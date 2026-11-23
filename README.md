@@ -1,0 +1,163 @@
+# Financial Advisor
+
+A private, single-user web application for reviewing U.S. stock decisions and tracking manually entered brokerage holdings. The browser UI, API, in-app rule monitor and shared notebook analysis run from one codebase. Azure SQL is required for application persistence in both demo and connected mode.
+
+## What is included
+
+- Watchlist, stock price chart, daily move alongside SPY, volume, moving averages, and source-linked news, earnings and quarterly results when covered by the provider.
+- Short-term and long-term plans with thesis, invalidation notes, price thresholds, earnings condition, and review date.
+- My Portfolio tracks ticker, fractional shares, average cost and optional cash. The screen separates position update times from market-data dates. Position value, unrealized gain/loss and concentration are based on tracked positions.
+- A scenario calculator, separate simulated share balances, and a decision journal with saved plan checks and supporting evidence snapshots.
+- A seven-day trading review, long-term plan review with due dates and position concentration, and in-app alerts based on connected daily closes.
+- Optional OpenAI explanations and a Jupyter walkthrough that uses the same calculation code.
+
+The app uses a small browser frontend served by FastAPI, so you do not need Node or a separately deployed UI. Data access uses ODBC Driver 18, pyodbc and a dedicated Azure SQL table. The workspace stores one versioned JSON document with an optimistic revision check. It is designed for one private workspace and one application worker. A concurrent write gets a conflict prompt to reload. A team deployment would need per-user access and a different storage model.
+
+## 1. Prerequisites
+
+Install Python 3.12, [Microsoft ODBC Driver 18](https://learn.microsoft.com/en-us/sql/connect/odbc/download-odbc-driver-for-sql-server), and a SQL client such as SSMS or VS Code with the MSSQL extension. On Windows, use the same architecture for Python and the ODBC driver. For cloud deployment, you need access to an Azure subscription, Azure CLI, and permission to create or configure Azure SQL Database, Container Registry, and Linux App Service. The cloud build uses ACR; it can build the image without local Docker. Azure resources and API calls can incur charges.
+
+## 2. Prepare Azure SQL
+
+1. Use an existing Azure SQL Database or create one from **Azure SQL → SQL databases → Create**. Record the logical server name and database name. For a new database, select a tier and region appropriate for the expected usage and cost.
+2. On the logical server, open **Networking**. For a public-endpoint setup, enable selected networks and add your current public client IP as a firewall rule. If the server uses a private endpoint, connect through its approved network and DNS path instead.
+3. Connect to the **target database**, using an administrator. Run `sql/01_schema.sql` in that database. It creates and initializes the application table without changing existing objects.
+4. In the same database, create a dedicated local-development database user and grant access to the application table. Use the SQL below or the templates in `sql/02_app_permissions.sql`. Substitute a strong generated password before execution. SQL password authentication requires a server configuration that permits it.
+
+```sql
+CREATE USER [financial_advisor_app] WITH PASSWORD = 'REPLACE_WITH_GENERATED_PASSWORD';
+GRANT SELECT, UPDATE ON OBJECT::dbo.FinancialAdvisorWorkspace TO [financial_advisor_app];
+```
+
+If the user already exists, run only the grant. On an Entra-only server, use an Entra user with the same table grants. On Windows, an ODBC connection using `Authentication=ActiveDirectoryInteractive;UID=your-user@your-domain` can prompt for sign-in. Use a different database or test workspace for experiments if you want to keep your real journal separate.
+
+## 3. Run locally on Windows
+
+From PowerShell, change to the extracted project folder containing this guide:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Copy-Item .env.example .env
+```
+
+Open `.env` in a local editor. Use the actual names and credentials. Enclose passwords containing ODBC delimiters in braces and follow ODBC escaping rules. Keep the outer dotenv quotes around the full connection string.
+
+```dotenv
+AZURE_SQL_CONNECTION_STRING="Driver={ODBC Driver 18 for SQL Server};Server=tcp:YOUR_SERVER.database.windows.net,1433;Database=YOUR_DATABASE;UID=financial_advisor_app;PWD={YOUR_DB_PASSWORD};Encrypt=yes;TrustServerCertificate=no;Connection Timeout=10;"
+APP_USERNAME=advisor
+APP_PASSWORD="REPLACE_WITH_A_DIFFERENT_LONG_RANDOM_PASSWORD"
+MARKET_MODE=connected
+MARKET_PROVIDER=alpaca
+ALPACA_API_KEY=PKCTXMDRIG7UTUCNFTB7RW2CAW
+ALPACA_API_SECRET=Hbn98wk3JWUFBS4coHV3MrjBFj9DLJrHWwk2sCxLQAch
+ALPACA_DATA_FEED=iex
+SEC_USER_AGENT=Financial Advisor faheem2023@ahmad@gmail.com
+NEWS_PROVIDER=none
+EARNINGS_PROVIDER=none
+OPENAI_API_KEY=
+OPENAI_MODEL=gpt-4o-mini
+FMP_API_KEY=
+ALERT_INTERVAL_SECONDS=900
+```
+
+Test and start:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -c "from dotenv import load_dotenv; load_dotenv(); from advisor.store import read; read(); print('Azure SQL workspace is readable')"
+.\.venv\Scripts\python.exe -m uvicorn advisor.main:app --host 127.0.0.1 --port 8000
+```
+
+On macOS or Linux use `python3.12 -m venv .venv`, `cp .env.example .env`, and replace the executable in the test and launch commands with `./.venv/bin/python`. Install Driver 18 for your OS before testing the connection.
+
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000) and sign in with the app username and password, which are separate from your Azure SQL credentials. Open **My Portfolio**, enter 3 shares of GOOGL at a sample cost of $180 and 3 shares of MU at $100. The portfolio shows fictional marks in demo mode. Reopen the app after a restart and verify the figures you entered are still present. Under the scenario calculator, enter 3 shares, a reference price of $90, and a scenario of $81. The result should be a $27 decrease. Under **Journal & Practice** record a paper buy and verify the actual share counts have stayed at 3.
+
+For your own account, use the exact ticker, fractional or whole share count, and average cost shown in your brokerage. A share count of zero removes a holding. Cash is optional and blank clears it. Portfolio P/L is an estimate using the average cost supplied and excludes dividends, fees, realized results and tax-lot details. Brokerage sync, statement imports, and order execution are outside this version.
+
+## 4. Enable the optional services
+
+- **Alpaca + SEC EDGAR:** Set `MARKET_MODE=connected`, `MARKET_PROVIDER=alpaca`, `ALPACA_API_KEY`, and `ALPACA_API_SECRET`, then restart. The default `ALPACA_DATA_FEED=iex` uses IEX prices and volume. Set `ALPACA_DATA_FEED=sip` if your account supports that feed. The app requests split-adjusted daily bars through the previous UTC date. See the [Alpaca historical bars reference](https://docs.alpaca.markets/us/reference/stockbarsingle-1).
+- **SEC EDGAR:** In Alpaca mode, set `SEC_USER_AGENT="Financial Advisor your-email@example.com"` using your contact email. EDGAR requires no API key. The app links recent filings and shows USD revenue, net income, and operating income where standard US GAAP tags are available for the reported period. See the [SEC EDGAR APIs](https://www.sec.gov/search-filings/edgar-application-programming-interfaces) and [SEC access guidelines](https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data).
+- **Optional news and earnings:** In Alpaca mode, set `NEWS_PROVIDER=fmp` and/or `EARNINGS_PROVIDER=fmp` with an entitled `FMP_API_KEY` to add either feed. Each defaults to `none`. Unavailable evidence feeds appear as coverage gaps. The earnings rule uses reported earnings from the calendar feed when available.
+- **Today news:** With Alpaca credentials configured, Today shows general financial headlines and a separate feed matched to tickers with positive shares in My Portfolio. Only the ticker symbols are sent to Alpaca for matching. Both tables refresh every minute while Today is visible. [Alpaca News API](https://docs.alpaca.markets/us/reference/news-3)
+- **FMP:** Set `MARKET_MODE=connected`, `MARKET_PROVIDER=fmp`, and `FMP_API_KEY` to use FMP for daily prices, news, earnings, and quarterly financials. See the [FMP quickstart](https://site.financialmodelingprep.com/developer/docs/quickstart) for endpoint access.
+- **Demo mode:** Set `MARKET_MODE=demo` for sample prices and evidence for GOOG, GOOGL, MU, MSFT and SPY. Connected mode uses a four-calendar-day stale check and monitors daily closes.
+- **OpenAI:** Set `OPENAI_API_KEY` and a chat model with JSON-mode support available to your project in `OPENAI_MODEL`. Restart and try **Ask the Analyst**. The request sends the selected stock evidence, selected plan and that ticker's tracked holding to OpenAI. Use sample holdings or leave the feature disabled if you prefer to avoid sharing those inputs. No key is rendered to the browser.
+- **Monitoring:** Save a plan with **Monitor configured rules** selected and a threshold. Connected mode polls on startup and then every `ALERT_INTERVAL_SECONDS` while running. Alerts remain available in **Today** and duplicates for the same rule and data date are suppressed. Refresh the Today tab to see new entries. A met entry rule does not imply an independent earnings rule was met. The UI supports rule review, and no broker orders are sent.
+
+## 5. Run the notebook
+
+From PowerShell in the application folder:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install jupyterlab
+.\.venv\Scripts\python.exe -m jupyter lab
+```
+
+Open `agent.ipynb`, select the project environment if prompted, and run all cells. The default notebook uses sample data and does not write to Azure SQL. Enable each connection switch only after configuring the relevant key. Keep the notebook beside the `advisor` package, as packaged.
+
+## 6. Deploy to Linux Azure App Service
+
+This walkthrough uses a private Azure Container Registry, an App Service system-assigned identity for registry pulls and SQL access, and the same one-user login over HTTPS. App Service and SQL may be in different resource groups. Keep the SQL server administrator configured for Microsoft Entra so you can create the workload's database principal.
+
+1. From the extracted project directory, sign in with `az login` and select your subscription with `az account set --subscription "<subscription>"`. In PowerShell, choose globally unique names and an available region:
+
+```powershell
+$group = "rg-financial-advisor"
+$region = "eastus"
+$acr = "REPLACEWITHUNIQUELOWERCASEACR"
+$app = "replace-with-unique-app-name"
+az group create --name $group --location $region
+az acr create --name $acr --resource-group $group --sku Basic
+az acr build --registry $acr --image financial-advisor:1 .
+```
+
+Keep ACR admin access disabled. The `.dockerignore` excludes `.env` from the Docker build context. Do not add real secrets elsewhere in the project folder.
+
+2. In Azure Portal create a **Web App** in the resource group with **Publish = Container**, **Operating System = Linux**, and an App Service plan supporting **Always On** (for example Basic B1, subject to availability). Select a temporary public quickstart container if the wizard requires an image before the app identity exists. Turn on **HTTPS Only** and **Always On** in the app's settings. Use one app instance and one Uvicorn worker for this release.
+3. In the app's **Identity** pane enable **System assigned**. In ACR **Access control (IAM)** grant the app identity **AcrPull** for a registry using classic RBAC. If the registry uses ABAC repository permissions, use the corresponding **Container Registry Repository Reader** role. Then configure the main application container via App Service Deployment Center using ACR, tag `financial-advisor:1`, and managed identity. Follow [Microsoft's custom container instructions](https://learn.microsoft.com/en-us/azure/app-service/configure-custom-container) for the portal's current image settings. If the portal offers the sidecar-based container flow, set the main container target port to `8000`. With the classic container flow, set `WEBSITES_PORT=8000` as an app setting.
+4. In App Service **Properties**, copy the outbound IP addresses. In Azure SQL logical server **Networking**, allow the relevant outbound IPs as individual firewall rules if using the public SQL endpoint. Check the additional possible IPs before a tier or infrastructure change. If SQL uses private access, configure VNet integration and private DNS for the SQL endpoint instead. See [App Service outbound IP addresses](https://learn.microsoft.com/en-us/azure/app-service/app-service-ip-addresses).
+5. Connect to the target Azure SQL database as its Entra administrator. Run the schema if needed, then create the app identity's user using the actual identity name and grant only the application-table permissions:
+
+```sql
+CREATE USER [REPLACE_WITH_APP_SERVICE_NAME] FROM EXTERNAL PROVIDER;
+GRANT SELECT, UPDATE ON OBJECT::dbo.FinancialAdvisorWorkspace TO [REPLACE_WITH_APP_SERVICE_NAME];
+```
+
+6. In App Service **Environment variables → App settings**, add the settings below. Enter the real settings directly in the portal or configure Key Vault references. Generate a unique long app password. Use the same database if you intend the Azure and local apps to view the same workspace. Stop your local alert worker when the Azure worker takes over.
+
+| Name | Value |
+|---|---|
+| AZURE_SQL_CONNECTION_STRING | `Driver={ODBC Driver 18 for SQL Server};Server=tcp:YOUR_SERVER.database.windows.net,1433;Database=YOUR_DATABASE;Authentication=ActiveDirectoryMsi;Encrypt=yes;TrustServerCertificate=no;Connection Timeout=10;` |
+| APP_USERNAME | Your chosen sign-in name |
+| APP_PASSWORD | Your generated app password |
+| MARKET_MODE | Start with `demo`; use `connected` after provisioning the provider |
+| MARKET_PROVIDER | `alpaca` (default, with SEC EDGAR evidence) or `fmp` |
+| ALPACA_API_KEY, ALPACA_API_SECRET | Alpaca credentials for connected prices |
+| ALPACA_DATA_FEED | `iex` by default or an entitled feed such as `sip` |
+| SEC_USER_AGENT | App name and contact email for public EDGAR requests |
+| NEWS_PROVIDER, EARNINGS_PROVIDER | In Alpaca mode, each defaults to `none` and also accepts `fmp` |
+| FMP_API_KEY | Required for any enabled FMP feed |
+| OPENAI_API_KEY | Optional OpenAI project key |
+| OPENAI_MODEL | A compatible model available to the project |
+| ALERT_INTERVAL_SECONDS | `900` by default |
+
+7. Save changes and restart the app. For a private endpoint or otherwise restricted site, use the appropriate access path. You can add App Service inbound access restrictions for known client networks. Open the default hostname shown on **Overview** using HTTPS. Check `/healthz`, sign in, then load **Today** and **My Portfolio**. The health endpoint checks that the process is responding. Successful sign-in plus a workspace load and a test write verify SQL access. Under **Health check**, you can use `/healthz` for process availability.
+8. Upgrade by building a new tag with `az acr build --registry $acr --image financial-advisor:2 .` and changing the image tag in Deployment Center. Keep the prior tag available to roll back. Use Azure SQL backups or point-in-time restore for application data. The schema script creates a dedicated table and includes no destructive cleanup.
+
+## 7. Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| Browser asks repeatedly for credentials | Use APP_USERNAME and APP_PASSWORD and retry in a private window. Azure SQL credentials are separate. |
+| Workspace unavailable | Verify target database, schema, table grant, connection string, ODBC driver, and SQL firewall. Check the host's outbound path and SQL principal. |
+| Azure SQL managed identity fails | Confirm App Service identity is enabled, the database user was created in the target database by an Entra administrator, and the name matches the identity. |
+| Container startup or image-pull failure | Inspect Deployment Center and Log stream. Verify the ACR pull role, exact repository/tag, and classic or sidecar port configuration. |
+| Connected charts or evidence fail | Check provider entitlement, quota and key. Return to demo mode to isolate market-data issues. |
+| Ask the Analyst is disabled or errors | Confirm the key and compatible model, project quota, and outbound connectivity. The other app functions stay available. |
+| App reports a write conflict | Reload the workspace and retry the edit. Avoid running multiple alert workers against the same database. |
+
+## Verification included
+
+Run the unit and API workflow tests with `python -m unittest discover -s tests -v`. They exercise the application using synthetic market data and a mocked store. The real SQL read/write, market-provider access, OpenAI requests, and Azure host deployment require your configured environment. Follow the smoke checks above before using the app with real holdings.

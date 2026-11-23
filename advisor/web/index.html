@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Financial Advisor</title>
+<link rel="stylesheet" href="/assets/style.css">
+<script defer src="/assets/app.js"></script>
+</head>
+<body>
+<header><div><strong>Financial Advisor</strong><small>Investment decision workspace</small></div><span id="mode">Connecting</span></header>
+<nav aria-label="Workspace">
+<button data-tab="today">Today</button><button data-tab="analyze">Analyze</button><button data-tab="portfolio">My Portfolio</button>
+<button data-tab="plans">My Plans</button><button data-tab="journal">Journal &amp; Practice</button><button data-tab="reviews">Reviews</button>
+</nav>
+<main>
+<p id="message" role="status" aria-live="polite"></p>
+<section id="today"><h1>Today</h1><div class="grid">
+<article><h2>Watchlist</h2><form id="watch-form"><label>Ticker<input name="symbol" required maxlength="12"></label><button>Add</button></form><div id="watchlist"></div></article>
+<article><h2>Rule alerts</h2><div id="alerts"></div></article></div><article><h2>Watchlist briefing</h2><button id="brief-button" type="button">Load briefing</button><div id="briefing"></div></article>
+<article aria-labelledby="market-news-title">
+<div class="news-heading"><h2 id="market-news-title">Financial news</h2><button id="refresh-news" type="button">Refresh news</button></div>
+<div class="table-wrap"><table class="news-table" aria-labelledby="market-news-title" hidden>
+<thead><tr><th scope="col">Headline</th><th scope="col">Source</th><th scope="col">Published</th></tr></thead>
+<tbody id="market-news"></tbody></table></div>
+<p id="market-news-status" class="meta" role="status">Loading headlines…</p>
+</article>
+<article aria-labelledby="portfolio-news-title">
+<h2 id="portfolio-news-title">Portfolio news</h2>
+<div class="table-wrap"><table class="news-table" aria-labelledby="portfolio-news-title" hidden>
+<thead><tr><th scope="col">Headline</th><th scope="col">Holdings</th><th scope="col">Source</th><th scope="col">Published</th></tr></thead>
+<tbody id="portfolio-news"></tbody></table></div>
+<p id="portfolio-news-status" class="meta" role="status">Loading headlines…</p>
+</article>
+</section>
+<section id="analyze" hidden><h1>Analyze a stock</h1>
+<form id="analyze-form" class="card"><label>Ticker<input name="symbol" required value="GOOGL" maxlength="12"></label>
+<label>Horizon<select name="horizon"><option value="trade">Short-term trade</option><option value="invest">Long-term investment</option></select></label><button>Analyze</button></form>
+<div id="analysis-result" hidden>
+<article><h2 id="symbol-title"></h2><p id="quote"></p><canvas id="chart" width="880" height="250" aria-label="Daily closing prices" role="img"></canvas></article>
+<div class="grid"><article><h2>Your plan check</h2><div id="checks"></div></article><article><h2>Ask the Analyst</h2>
+<form id="ask-form"><label>Question<textarea name="question" rows="3" required maxlength="1200" placeholder="What matters for my plan before earnings?"></textarea></label><button id="ask-button">Ask</button></form><div id="answer" aria-live="polite"></div></article></div>
+<article><h2>Evidence</h2><div id="evidence"></div></article></div></section>
+<section id="portfolio" hidden><h1>My Portfolio</h1>
+<p>Enter positions from your brokerage and update them after trades. A share count of zero removes a position.</p>
+<div class="grid"><article><h2>Record a holding</h2><form id="holding-form">
+<label>Ticker<input name="symbol" required maxlength="12"></label><label>Shares<input name="shares" type="number" min="0" step="any" required></label>
+<label>Average cost per share<input name="cost" type="number" min="0" step="any" required></label><button>Save holding</button></form></article>
+<article><h2>Cash balance</h2><form id="cash-form"><label>Optional cash, USD<input name="amount" type="number" min="0" step="any"></label><button>Save cash</button></form></article></div>
+<article><h2>Tracked holdings</h2><div id="holdings"></div></article>
+<article><h2>What if the price changes?</h2><form id="scenario-form">
+<label>Shares<input name="shares" type="number" min="0" step="any" required></label><label>Entry or reference price<input name="entry" type="number" min="0" step="any" required></label>
+<label>Scenario price<input name="exit" type="number" min="0" step="any" required></label><button>Calculate</button></form><p id="scenario-result"></p></article><article><h2>Preview adding shares</h2><form id="allocation-form"><label>Ticker<input name="symbol" maxlength="12" required></label><label>Additional shares<input name="shares" type="number" min="0" step="any" required></label><label>Assumed price<input name="price" type="number" min="0" step="any" required></label><button>Preview</button></form><p id="allocation-result"></p></article></section>
+<section id="plans" hidden><h1>My Plans</h1><article><h2>Save or edit a plan</h2><form id="plan-form">
+<label>Ticker<input name="symbol" required maxlength="12"></label><label>Horizon<select name="horizon"><option value="trade">Short-term trade</option><option value="invest">Long-term investment</option></select></label>
+<label class="wide">Why would you own it?<textarea name="thesis" required maxlength="1500"></textarea></label>
+<label class="wide">What would change your mind?<textarea name="invalidation" maxlength="1500"></textarea></label>
+<label>Entry at or below<input name="entry" type="number" min="0" step="any"></label><label>Exit review at or below<input name="exit" type="number" min="0" step="any"></label>
+<label>Require earnings reported on or after<input name="earnings_after" type="date"></label><label>Review date<input name="review_date" type="date"></label>
+<label class="check"><input name="monitor" type="checkbox"> Monitor configured rules</label><button>Save plan</button></form></article><article><h2>Saved plans</h2><div id="saved-plans"></div></article></section>
+<section id="journal" hidden><h1>Journal &amp; Practice</h1><article><h2>Record a decision</h2><form id="journal-form">
+<label>Ticker<input name="symbol" required maxlength="12"></label><label>Horizon<select name="horizon"><option value="trade">Short-term trade</option><option value="invest">Long-term investment</option></select></label>
+<label>Decision<select name="action"><option value="wait">Wait</option><option value="skip">Skip</option><option value="paper_buy">Paper buy</option><option value="paper_sell">Paper sell</option></select></label>
+<label class="wide">Reason<textarea name="reason" required maxlength="1200"></textarea></label>
+<label>Paper shares<input name="shares" type="number" min="0" step="any"></label><label>Assumed fill price<input name="fill" type="number" min="0" step="any"></label><button>Record</button>
+</form></article><article><h2>Paper positions</h2><div id="paper"></div></article><article><h2>Decision history</h2><div id="decisions"></div></article></section>
+<section id="reviews" hidden><h1>Reviews</h1><div class="grid"><article><h2>Trading · Last 7 days</h2><div id="weekly"></div></article>
+<article><h2>Investing · Monthly review</h2><div id="monthly"></div></article></div></section>
+</main>
+</body>
+</html>

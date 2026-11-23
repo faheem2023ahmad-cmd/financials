@@ -1,0 +1,380 @@
+import asyncio
+import logging
+import os
+import secrets
+from contextlib import asynccontextmanager, suppress
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from uuid import uuid4
+
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
+
+from . import store
+from .analysis import analyze, explain, plan_check, prices, ticker, valuation
+from .market_sources import alpaca_news
+
+load_dotenv()
+web = Path(__file__).parent / "web"
+security = HTTPBasic(auto_error=False)
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def mode():
+    value = os.getenv("MARKET_MODE", "demo")
+    if value not in {"demo", "connected"}:
+        raise ValueError("MARKET_MODE must be demo or connected.")
+    return value
+
+
+def require_user(credentials: HTTPBasicCredentials | None = Depends(security)):
+    password = os.getenv("APP_PASSWORD")
+    if not password:
+        raise HTTPException(503, "Set APP_PASSWORD to enable the workspace.")
+    user = os.getenv("APP_USERNAME", "advisor")
+    if credentials:
+        user_ok = secrets.compare_digest(credentials.username.encode(), user.encode())
+        password_ok = secrets.compare_digest(credentials.password.encode(), password.encode())
+        if user_ok and password_ok:
+            return
+    raise HTTPException(401, "Sign in to the workspace.", headers={"WWW-Authenticate": 'Basic realm="Financial Advisor"'})
+
+
+def snapshot(symbol, horizon):
+    if horizon not in {"trade", "invest"}:
+        raise ValueError("Choose trade or invest.")
+    result = analyze(symbol, mode(), horizon)
+    result["retrieved_at"] = now()
+    return result
+
+
+def run_alerts():
+    state, revision = store.read()
+    selected_mode = mode()
+    if selected_mode == "demo":
+        return
+    alerts = state.setdefault("alerts", {})
+    status = {}
+    run_time = now()
+    for key, plan in state.get("plans", {}).items():
+        if not plan.get("monitor"):
+            continue
+        try:
+            result = snapshot(plan["symbol"], plan["horizon"])
+        except ValueError:
+            status[key] = "Price data unavailable"
+            continue
+        status[key] = "Stale price data" if result["stale"] else f"Checked close of {result['as_of']}"
+        checks = plan_check(plan, result)
+        for check in checks:
+            if check["status"] != "Met":
+                continue
+            event_date = check.get("event_date", result["as_of"])
+            alert_id = repr([key, check["label"], check["threshold"], event_date])
+            alerts.setdefault(alert_id, {"symbol": plan["symbol"], "horizon": plan["horizon"],
+                                       "rule": check, "as_of": event_date, "at": run_time})
+    if status:
+        state["alert_status"] = {"at": run_time, "plans": status}
+        state["alerts"] = dict(list(alerts.items())[-500:])
+        store.write(state, revision)
+
+
+async def monitor():
+    interval = max(60, int(os.getenv("ALERT_INTERVAL_SECONDS", "900")))
+    while True:
+        try:
+            await run_in_threadpool(run_alerts)
+        except (store.StoreError, store.Conflict, ValueError):
+            logging.getLogger(__name__).warning("Alert check deferred. Check configuration or retry next interval.")
+        await asyncio.sleep(interval)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    task = asyncio.create_task(monitor()) if mode() == "connected" else None
+    try:
+        yield
+    finally:
+        if task:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+
+app = FastAPI(title="Financial Advisor", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.mount("/assets", StaticFiles(directory=web), name="assets")
+
+
+@app.middleware("http")
+async def enforce_json(request: Request, call_next):
+    if request.method == "POST" and request.url.path.startswith("/api/"):
+        if request.headers.get("content-type", "").split(";")[0] != "application/json":
+            return JSONResponse({"detail": "Expected application/json."}, status_code=415)
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    return response
+
+
+@app.exception_handler(ValueError)
+async def invalid(request, exc):
+    return JSONResponse({"detail": str(exc)}, status_code=400)
+
+
+@app.exception_handler(store.StoreError)
+async def db_unavailable(request, exc):
+    return JSONResponse({"detail": str(exc)}, status_code=503)
+
+
+@app.exception_handler(store.Conflict)
+async def conflict(request, exc):
+    return JSONResponse({"detail": str(exc)}, status_code=409)
+
+
+@app.get("/healthz")
+def health():
+    return {"status": "up"}
+
+
+@app.get("/", dependencies=[Depends(require_user)])
+def index():
+    return FileResponse(web / "index.html")
+
+
+@app.get("/api/workspace", dependencies=[Depends(require_user)])
+def workspace():
+    state, _ = store.read()
+    return {"state": state, "mode": mode(), "analyst": bool(os.getenv("OPENAI_API_KEY"))}
+
+
+@app.get("/api/news", dependencies=[Depends(require_user)])
+def news():
+    state, _ = store.read()
+    holdings = tuple(symbol for symbol, holding in state.get("holdings", {}).items() if holding["shares"] > 0)
+    feeds = {}
+    for name, symbols in (("market", ()), ("portfolio", holdings)):
+        if name == "portfolio" and not symbols:
+            feeds[name] = {"articles": [], "message": "Add a stock in My Portfolio to see related headlines."}
+            continue
+        try:
+            articles = alpaca_news(symbols)
+        except ValueError as exc:
+            feeds[name] = {"articles": [], "message": str(exc)}
+        else:
+            feeds[name] = {"articles": articles, "message": "No recent headlines found." if not articles else ""}
+    return feeds
+
+
+@app.get("/api/analysis/{symbol}", dependencies=[Depends(require_user)])
+def analysis_route(symbol: str, horizon: str = "trade"):
+    result = snapshot(symbol, horizon)
+    state, _ = store.read()
+    plan = state.get("plans", {}).get(f"{result['symbol']}:{horizon}")
+    return {**result, "checks": plan_check(plan, result) if plan else [], "plan": plan}
+
+
+@app.get("/api/briefing", dependencies=[Depends(require_user)])
+def briefing():
+    state, _ = store.read()
+    output = []
+    for symbol in state.get("watchlist", [])[:5]:
+        try:
+            result = snapshot(symbol, "trade")
+        except ValueError:
+            output.append({"symbol": symbol, "error": "Market data unavailable"})
+            continue
+        since = "2025-01-31" if result["mode"] == "demo" else datetime.now(timezone.utc).date().isoformat()
+        upcoming = sorted(
+            (item for item in result["evidence"] if item["type"] == "earnings" and item["date"] >= since
+             and not item["detail"]["reported"]),
+            key=lambda item: item["date"],
+        )
+        output.append({"symbol": symbol, "close": result["price"], "as_of": result["as_of"],
+                       "change_pct": result["change_pct"], "stale": result["stale"],
+                       "earnings": upcoming[0] if upcoming else None})
+    return output
+
+
+class AnalystQuery(BaseModel):
+    symbol: str
+    horizon: str
+    question: str = Field(min_length=2, max_length=1200)
+
+
+@app.post("/api/analyst", dependencies=[Depends(require_user)])
+def analyst(body: AnalystQuery):
+    result = snapshot(body.symbol, body.horizon)
+    state, _ = store.read()
+    symbol = result["symbol"]
+    plan = state.get("plans", {}).get(f"{symbol}:{body.horizon}")
+    position = state.get("holdings", {}).get(symbol)
+    if position:
+        mark = None if result["stale"] else result["price"]
+        position = {**position, **valuation(position["shares"], position["cost"], mark)}
+    answer = explain(body.question, result, plan, position)
+    return {**answer, "evidence": result["evidence"], "as_of": result["as_of"]}
+
+
+@app.get("/api/portfolio", dependencies=[Depends(require_user)])
+def portfolio():
+    state, _ = store.read()
+    output = []
+    for symbol, holding in state.get("holdings", {}).items():
+        mark = None
+        as_of = None
+        stale = False
+        try:
+            row = prices(symbol, mode())[-1]
+            mark, as_of = row["close"], row["date"]
+            stale = mode() == "connected" and (datetime.now(timezone.utc).date() - date.fromisoformat(as_of)).days > 4
+        except ValueError:
+            pass
+        output.append({"symbol": symbol, **holding, "price": mark, "as_of": as_of, "stale": stale,
+                       **valuation(holding["shares"], holding["cost"], mark)})
+    return {"rows": output, "cash": state.get("cash"), "mode": mode()}
+
+
+class Scenario(BaseModel):
+    shares: float = Field(gt=0, le=1e9, allow_inf_nan=False)
+    entry: float = Field(gt=0, le=1e9, allow_inf_nan=False)
+    exit: float = Field(ge=0, le=1e9, allow_inf_nan=False)
+
+
+@app.post("/api/scenario", dependencies=[Depends(require_user)])
+def scenario(body: Scenario):
+    return valuation(body.shares, body.entry, body.exit)
+
+
+class Holding(BaseModel):
+    symbol: str
+    shares: float = Field(ge=0, le=1e9, allow_inf_nan=False)
+    cost: float = Field(ge=0, le=1e9, allow_inf_nan=False)
+
+
+class Cash(BaseModel):
+    amount: float | None = Field(default=None, ge=0, le=1e12, allow_inf_nan=False)
+
+
+class Watch(BaseModel):
+    symbol: str
+    remove: bool = False
+
+
+class Plan(BaseModel):
+    symbol: str
+    horizon: str
+    thesis: str = Field(min_length=1, max_length=1500)
+    invalidation: str = Field(default="", max_length=1500)
+    entry: float | None = Field(default=None, gt=0, le=1e9, allow_inf_nan=False)
+    exit: float | None = Field(default=None, gt=0, le=1e9, allow_inf_nan=False)
+    earnings_after: date | None = None
+    review_date: date | None = None
+    monitor: bool = False
+
+
+class Decision(BaseModel):
+    symbol: str
+    horizon: str
+    action: str
+    reason: str = Field(min_length=1, max_length=1200)
+    shares: float | None = Field(default=None, gt=0, le=1e9, allow_inf_nan=False)
+    fill: float | None = Field(default=None, gt=0, le=1e9, allow_inf_nan=False)
+
+
+@app.post("/api/holdings", dependencies=[Depends(require_user)])
+def holding_write(body: Holding):
+    state, revision = store.read()
+    key = ticker(body.symbol)
+    holdings = state.setdefault("holdings", {})
+    if body.shares == 0:
+        holdings.pop(key, None)
+    else:
+        if key not in holdings and len(holdings) >= 25:
+            raise ValueError("The workspace supports up to 25 tracked holdings.")
+        holdings[key] = {"shares": body.shares, "cost": body.cost, "updated_at": now()}
+    store.write(state, revision)
+    return {"saved": True}
+
+
+@app.post("/api/cash", dependencies=[Depends(require_user)])
+def cash_write(body: Cash):
+    state, revision = store.read()
+    state["cash"] = body.amount
+    store.write(state, revision)
+    return {"saved": True}
+
+
+@app.post("/api/watchlist", dependencies=[Depends(require_user)])
+def watch_write(body: Watch):
+    state, revision = store.read()
+    items = set(state.get("watchlist", []))
+    symbol = ticker(body.symbol)
+    if body.remove:
+        items.discard(symbol)
+    else:
+        items.add(symbol)
+        if len(items) > 25:
+            raise ValueError("The workspace supports up to 25 watchlist tickers.")
+    state["watchlist"] = sorted(items)
+    store.write(state, revision)
+    return {"saved": True}
+
+
+@app.post("/api/plans", dependencies=[Depends(require_user)])
+def plan_write(body: Plan):
+    if body.horizon not in {"trade", "invest"} or not body.thesis.strip():
+        raise ValueError("Choose a horizon and enter your thesis.")
+    state, revision = store.read()
+    symbol = ticker(body.symbol)
+    plans = state.setdefault("plans", {})
+    key = f"{symbol}:{body.horizon}"
+    if key not in plans and len(plans) >= 25:
+        raise ValueError("The workspace supports up to 25 plans.")
+    plans[key] = {**body.model_dump(mode="json"), "symbol": symbol, "updated_at": now()}
+    store.write(state, revision)
+    return {"saved": True}
+
+
+@app.post("/api/journal", dependencies=[Depends(require_user)])
+def journal_write(body: Decision):
+    if body.action not in {"wait", "skip", "paper_buy", "paper_sell"} or not body.reason.strip():
+        raise ValueError("Select a valid decision and enter a reason.")
+    state, revision = store.read()
+    symbol = ticker(body.symbol)
+    paper = state.setdefault("paper", {})
+    balance = paper.get(symbol, 0)
+    if body.action.startswith("paper_"):
+        if body.shares is None or body.fill is None:
+            raise ValueError("Enter a positive quantity and simulated fill price.")
+        if body.action == "paper_sell" and body.shares > balance:
+            raise ValueError("The paper account does not hold enough shares.")
+        delta = Decimal(str(body.shares))
+        paper[symbol] = float(Decimal(str(balance)) + (delta if body.action == "paper_buy" else -delta))
+    result = None
+    checks = []
+    plan = state.get("plans", {}).get(f"{symbol}:{body.horizon}")
+    try:
+        result = snapshot(symbol, body.horizon)
+        checks = plan_check(plan, result) if plan else []
+        result.pop("prices")
+    except ValueError:
+        if body.horizon not in {"trade", "invest"}:
+            raise ValueError("Choose trade or invest.") from None
+    state.setdefault("journal", []).append({
+        **body.model_dump(), "symbol": symbol, "id": uuid4().hex, "at": now(),
+        "snapshot": result, "checks": checks, "plan": plan, "mode": mode(),
+    })
+    store.write(state, revision)
+    return {"saved": True}

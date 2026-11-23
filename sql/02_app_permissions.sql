@@ -1,0 +1,7 @@
+-- Choose ONE user creation statement, uncomment and edit it, then run the script
+-- against the target database. Use the actual App Service identity display name
+-- or the contained SQL username. Keep passwords out of the saved script.
+-- CREATE USER [YOUR_APP_SERVICE_NAME] FROM EXTERNAL PROVIDER;
+-- CREATE USER [financial_advisor_app] WITH PASSWORD = 'REPLACE_WITH_RANDOM_PASSWORD';
+-- Edit these grantee names and uncomment the statements after creating the user.
+-- GRANT SELECT, UPDATE ON OBJECT::dbo.FinancialAdvisorWorkspace TO [YOUR_DATABASE_USER];
