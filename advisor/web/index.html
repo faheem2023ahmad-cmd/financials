@@ -12,6 +12,7 @@
 <nav aria-label="Workspace">
 <button data-tab="today">Today</button><button data-tab="analyze">Analyze</button><button data-tab="portfolio">My Portfolio</button>
 <button data-tab="plans">My Plans</button><button data-tab="journal">Journal &amp; Practice</button><button data-tab="reviews">Reviews</button>
+<button data-tab="news-reviews">News Reviews</button>
 </nav>
 <main>
 <p id="message" role="status" aria-live="polite"></p>
@@ -42,10 +43,10 @@
 <form id="ask-form"><label>Question<textarea name="question" rows="3" required maxlength="1200" placeholder="What matters for my plan before earnings?"></textarea></label><button id="ask-button">Ask</button></form><div id="answer" aria-live="polite"></div></article></div>
 <article><h2>Evidence</h2><div id="evidence"></div></article></div></section>
 <section id="portfolio" hidden><h1>My Portfolio</h1>
-<p>Enter positions from your brokerage and update them after trades. A share count of zero removes a position.</p>
-<div class="grid"><article><h2>Record a holding</h2><form id="holding-form">
+<div class="grid"><article id="holding-editor"><h2 id="holding-title">Add a holding</h2><form id="holding-form">
 <label>Ticker<input name="symbol" required maxlength="12"></label><label>Shares<input name="shares" type="number" min="0" step="any" required></label>
-<label>Average cost per share<input name="cost" type="number" min="0" step="any" required></label><button>Save holding</button></form></article>
+<label>Average cost per share<input name="cost" type="number" min="0" step="any" required></label>
+<button id="save-holding">Add holding</button><button type="button" id="cancel-holding-edit" class="secondary-button" hidden>Cancel edit</button></form></article>
 <article><h2>Cash balance</h2><form id="cash-form"><label>Optional cash, USD<input name="amount" type="number" min="0" step="any"></label><button>Save cash</button></form></article></div>
 <article><h2>Tracked holdings</h2><div id="holdings"></div></article>
 <article><h2>What if the price changes?</h2><form id="scenario-form">
@@ -66,6 +67,46 @@
 </form></article><article><h2>Paper positions</h2><div id="paper"></div></article><article><h2>Decision history</h2><div id="decisions"></div></article></section>
 <section id="reviews" hidden><h1>Reviews</h1><div class="grid"><article><h2>Trading · Last 7 days</h2><div id="weekly"></div></article>
 <article><h2>Investing · Monthly review</h2><div id="monthly"></div></article></div></section>
+<section id="news-reviews" hidden>
+  <div class="report-heading">
+    <div><h1>News Reviews</h1><p>Review scheduled and on-demand stock decisions.</p></div>
+    <button id="run-news-review" type="button">Run analysis now</button>
+  </div>
+  <p id="review-feedback" role="status" class="meta"></p>
+  <form id="review-filters" class="card report-filters">
+    <label>Ticker<input name="symbol" maxlength="12" placeholder="All tickers"></label>
+    <label>From (ET)<input name="start" type="datetime-local"></label>
+    <label>Through (ET)<input name="end" type="datetime-local"></label>
+    <button>Apply filters</button><button id="reset-review-filters" class="secondary-button" type="button">Clear</button>
+  </form>
+  <article aria-labelledby="review-history-title">
+    <h2 id="review-history-title">Run history</h2>
+    <p class="meta" id="review-history-status" role="status"></p>
+    <div class="table-wrap">
+      <table class="report-table" id="review-history-table" hidden>
+        <thead><tr><th scope="col">Run time (ET)</th><th scope="col">Trigger</th><th scope="col">Status</th><th scope="col">Tickers</th><th scope="col">Buy</th><th scope="col">Sell</th><th scope="col">Details</th></tr></thead>
+        <tbody id="review-history-rows"></tbody>
+      </table>
+    </div>
+    <div class="report-pagination" id="review-pagination" hidden>
+      <button id="review-previous" class="secondary-button" type="button">Previous</button><span id="review-page" class="meta"></span>
+      <button id="review-next" class="secondary-button" type="button">Next</button>
+    </div>
+  </article>
+  <article id="review-detail" hidden aria-labelledby="review-detail-title">
+    <h2 id="review-detail-title" tabindex="-1">Ticker decisions</h2>
+    <p class="meta" id="review-detail-meta"></p>
+    <p id="review-detail-description" class="meta"></p>
+    <div id="review-metrics" class="report-metrics"></div>
+    <p id="review-decisions-empty" class="meta" hidden>No ticker decisions in this run.</p>
+    <div class="table-wrap">
+      <table class="report-table decision-table" id="review-decision-table">
+        <thead><tr><th scope="col">Ticker</th><th scope="col">Decision</th><th scope="col">Held</th><th scope="col">Suggested shares</th><th scope="col">Daily close</th><th scope="col">Rationale and evidence</th></tr></thead>
+        <tbody id="review-decision-rows"></tbody>
+      </table>
+    </div>
+  </article>
+</section>
 </main>
 </body>
 </html>

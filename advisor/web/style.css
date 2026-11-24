@@ -46,3 +46,26 @@ canvas { display: block; width: 100%; height: auto; background: #f4f8f5; border-
 #message:empty { display: none; }
 #message { background: #e5efe8; padding: 10px; border-radius: 7px; }
 #message.error { color: #812525; background: #f9e9e9; }
+.report-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; margin: 20px 0; }
+.report-heading h1 { margin: 0; }
+.report-heading p { color: var(--muted); margin: 5px 0 0; }
+.report-filters { margin-bottom: 16px; }
+.report-filters input[type="text"], .report-filters input[name="symbol"] { width: 9rem; }
+.secondary-button { background: #e6f2eb; color: var(--ink); }
+.secondary-button:disabled { cursor: default; }
+.holding-actions button { margin: 0 5px 5px 0; }
+.holding-delete { color: #842d27; background: #fae6e4; }
+.report-table thead { background: #edf4f0; }
+.report-table td { vertical-align: top; }
+.report-pagination { display: flex; align-items: center; gap: 12px; margin-top: 14px; }
+.report-pill { display: inline-block; border-radius: 999px; padding: 3px 9px; background: #edf1ef; color: var(--ink); font-size: 12px; font-weight: 650; }
+.report-pill.buy, .report-pill.completed { background: #deefe4; color: #145235; }
+.report-pill.sell, .report-pill.failed { background: #fae6e4; color: #842d27; }
+.report-pill.partial, .report-pill.insufficient_evidence { background: #f8efd7; color: #694d17; }
+.report-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin: 16px 0; }
+.report-metrics div { background: #f3f7f4; border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px; }
+.report-metrics strong { display: block; font-size: 18px; }
+.decision-table td:last-child { min-width: 230px; width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.decision-table details { margin-top: 8px; }
+.decision-table details ul { margin: 6px 0; padding-left: 18px; }
+#review-feedback:empty, #review-detail-description:empty { display: none; }

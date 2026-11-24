@@ -3,7 +3,7 @@ import logging
 import os
 import secrets
 from contextlib import asynccontextmanager, suppress
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
@@ -19,6 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from . import store
 from .analysis import analyze, explain, plan_check, prices, ticker, valuation
 from .market_sources import alpaca_news
+from .news_review import monitor_reviews, review_history, run_review
 
 load_dotenv()
 web = Path(__file__).parent / "web"
@@ -100,12 +101,20 @@ async def monitor():
 
 @asynccontextmanager
 async def lifespan(app):
-    task = asyncio.create_task(monitor()) if mode() == "connected" else None
+    market_mode = mode()
+    review_enabled = os.getenv("NEWS_REVIEW_ENABLED", "false").strip().lower() == "true"
+    interval = int(os.getenv("NEWS_REVIEW_INTERVAL_MINUTES", "60")) if review_enabled else 60
+    if interval < 1:
+        raise ValueError("NEWS_REVIEW_INTERVAL_MINUTES must be a positive integer.")
+    tasks = [asyncio.create_task(monitor())] if market_mode == "connected" else []
+    if review_enabled:
+        tasks.append(asyncio.create_task(monitor_reviews(market_mode, interval)))
     try:
         yield
     finally:
-        if task:
+        for task in tasks:
             task.cancel()
+        for task in tasks:
             with suppress(asyncio.CancelledError):
                 await task
 
@@ -175,6 +184,36 @@ def news():
         else:
             feeds[name] = {"articles": articles, "message": "No recent headlines found." if not articles else ""}
     return feeds
+
+
+@app.get("/api/news-reviews", dependencies=[Depends(require_user)])
+def news_reviews(symbol: str = "", start: datetime | None = None, end: datetime | None = None, page: int = 1):
+    if page < 1 or page > 100000:
+        raise ValueError("Invalid page number.")
+    if any(bound is not None and bound.tzinfo is not None for bound in (start, end)):
+        raise ValueError("Enter dates and times in Eastern Time without an offset.")
+    if start and end and start > end:
+        raise ValueError("The start must be on or before the end.")
+    try:
+        exclusive_end = end + timedelta(minutes=1) if end else None
+    except OverflowError:
+        raise ValueError("Invalid end date.") from None
+    return review_history(ticker(symbol) if symbol.strip() else None, start, exclusive_end, page)
+
+
+@app.post("/api/news-reviews/run", dependencies=[Depends(require_user)])
+def start_news_review():
+    interval = int(os.getenv("NEWS_REVIEW_INTERVAL_MINUTES", "60"))
+    if interval < 1:
+        raise ValueError("NEWS_REVIEW_INTERVAL_MINUTES must be positive.")
+    try:
+        saved = run_review(datetime.now(timezone.utc).replace(microsecond=0), mode(), interval, trigger="manual")
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Manual news review could not be saved (%s).", type(exc).__name__)
+        raise store.StoreError("The review could not be saved. Check the database and app logs.") from None
+    if not saved:
+        raise HTTPException(409, "A review is already running or was just started. Try again shortly.")
+    return {"saved": True}
 
 
 @app.get("/api/analysis/{symbol}", dependencies=[Depends(require_user)])
@@ -261,6 +300,14 @@ class Holding(BaseModel):
     symbol: str
     shares: float = Field(ge=0, le=1e9, allow_inf_nan=False)
     cost: float = Field(ge=0, le=1e9, allow_inf_nan=False)
+    original_symbol: str | None = None
+    original_updated_at: str | None = None
+    create_only: bool = False
+
+
+class HoldingRemoval(BaseModel):
+    symbol: str
+    original_updated_at: str | None = None
 
 
 class Cash(BaseModel):
@@ -298,12 +345,39 @@ def holding_write(body: Holding):
     state, revision = store.read()
     key = ticker(body.symbol)
     holdings = state.setdefault("holdings", {})
+    original = ticker(body.original_symbol) if body.original_symbol is not None else None
+    if original:
+        _check_holding_version(holdings, original, body.original_updated_at)
+        if key != original and key in holdings:
+            raise store.Conflict(f"{key} already exists. Edit that holding or delete the duplicate first.")
+        if body.shares == 0:
+            raise ValueError("Enter positive shares or use Delete to remove this holding.")
+        holdings.pop(original)
+    elif body.create_only and key in holdings:
+        raise store.Conflict(f"{key} already exists. Use Edit on the existing holding.")
     if body.shares == 0:
         holdings.pop(key, None)
     else:
         if key not in holdings and len(holdings) >= 25:
             raise ValueError("The workspace supports up to 25 tracked holdings.")
-        holdings[key] = {"shares": body.shares, "cost": body.cost, "updated_at": now()}
+        holdings[key] = {"shares": body.shares, "cost": body.cost, "updated_at": datetime.now(timezone.utc).isoformat()}
+    store.write(state, revision)
+    return {"saved": True}
+
+
+def _check_holding_version(holdings, symbol, expected):
+    holding = holdings.get(symbol)
+    if not holding or (expected is not None and holding["updated_at"] != expected):
+        raise store.Conflict(f"{symbol} has changed or was removed. Refresh My Portfolio and try again.")
+
+
+@app.post("/api/holdings/delete", dependencies=[Depends(require_user)])
+def holding_delete(body: HoldingRemoval):
+    state, revision = store.read()
+    symbol = ticker(body.symbol)
+    holdings = state.get("holdings", {})
+    _check_holding_version(holdings, symbol, body.original_updated_at)
+    del holdings[symbol]
     store.write(state, revision)
     return {"saved": True}
 

@@ -235,6 +235,29 @@ async function openAnalysis(symbol, horizon = "trade") {
     el("answer").textContent = workspace.analyst ? "" : "Configure OPENAI_API_KEY to enable questions.";
 }
 
+let editingHolding = null;
+
+function setHoldingEditor(holding = null) {
+    editingHolding = holding;
+    const form = el("holding-form");
+    form.reset();
+    el("holding-title").textContent = holding ? "Edit " + holding.symbol : "Add a holding";
+    el("save-holding").textContent = holding ? "Save changes" : "Add holding";
+    el("cancel-holding-edit").hidden = !holding;
+    if (holding) {
+        fields(form, holding);
+        form.elements.symbol.focus();
+    }
+}
+
+async function deleteHolding(item) {
+    if (!window.confirm("Delete " + item.symbol + " from My Portfolio?")) return;
+    await api("holdings/delete", {symbol: item.symbol, original_updated_at: item.updated_at});
+    if (editingHolding?.symbol === item.symbol) setHoldingEditor();
+    notice(item.symbol + " removed from My Portfolio.");
+    await refresh();
+}
+
 async function refreshPortfolio() {
     const result = await api("portfolio");
     const rows = result.rows;
@@ -249,7 +272,14 @@ async function refreshPortfolio() {
         for (const value of [item.symbol, item.shares, money(item.cost),
             item.price == null ? "Unavailable" : money(item.price) + " · " + item.as_of + (item.stale ? " (stale)" : ""),
             money(item.value), money(item.pnl) + " · " + percent(item.pnl_pct), item.updated_at]) line.insertCell().textContent = value;
-        line.insertCell().append(action("Edit", () => fields(el("holding-form"), item)),
+        const remove = action("Delete", () => deleteHolding(item));
+        remove.className = "holding-delete";
+        remove.setAttribute("aria-label", "Delete " + item.symbol);
+        const edit = action("Edit", () => setHoldingEditor(item));
+        edit.setAttribute("aria-label", "Edit " + item.symbol);
+        const actions = line.insertCell();
+        actions.className = "holding-actions";
+        actions.append(edit, remove,
             action("Analyze", () => openAnalysis(item.symbol)),
             action("Scenario", () => fields(el("scenario-form"), {shares: item.shares, entry: item.price})),
             action("Add preview", () => fields(el("allocation-form"), {symbol: item.symbol, price: item.price})));
@@ -300,8 +330,148 @@ function save(path) {
     };
 }
 
+const easternTime = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", year: "numeric", month: "short", day: "numeric",
+    hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "short",
+});
+const reportNumber = new Intl.NumberFormat("en-US", {maximumSignificantDigits: 12});
+let reviewPage = 1;
+let reviewFilters = {};
+let reviewRequest = 0;
+
+function reviewLabel(value) {
+    return value ? value[0].toUpperCase() + value.slice(1).replaceAll("_", " ") : "—";
+}
+
+function reviewPill(value) {
+    return node("span", reviewLabel(value), "report-pill " + (value || ""));
+}
+
+function openReview(run) {
+    el("review-detail").hidden = false;
+    el("review-detail-meta").textContent = easternTime.format(new Date(run.time)) + " · " +
+        reviewLabel(run.trigger) + " · " + run.model + " · Saved " + easternTime.format(new Date(run.completed));
+    el("review-detail-description").textContent = run.description || "";
+    const summary = run.summary;
+    el("review-metrics").replaceChildren(...[
+        ["Tickers reviewed", summary.reviewed_tickers], ["Holdings reviewed", summary.held_tickers],
+        ["Buy decisions", summary.buy_tickers], ["Sell decisions", summary.sell_tickers],
+        ["Recorded cash", money(summary.cash_usd)],
+    ].map(([label, value]) => {
+        const tile = node("div");
+        tile.append(node("span", label, "meta"), node("strong", value ?? "—"));
+        return tile;
+    }));
+    el("review-decision-table").hidden = !run.decisions.length;
+    el("review-decisions-empty").hidden = Boolean(run.decisions.length);
+    el("review-decision-rows").replaceChildren(...run.decisions.map(item => {
+        const line = node("tr");
+        const decision = node("td");
+        decision.append(reviewPill(item.decision || item.status));
+        const reason = node("td", item.description);
+        const sources = item.evidence.cited_sources || [];
+        const stories = item.evidence.news || [];
+        if (stories.length) {
+            const details = node("details");
+            details.append(node("summary", "News evidence (" + stories.length + ")"));
+            const links = node("ul");
+            stories.forEach(story => {
+                const entry = node("li");
+                entry.append(linkFor(story), node("span", " · " + easternTime.format(new Date(story.published)) +
+                    (sources.some(source => source.id === story.id) ? " · Cited" : ""), "meta"));
+                links.append(entry);
+            });
+            details.append(links);
+            reason.append(details);
+        } else {
+            reason.append(node("p", item.evidence.news_status === "unavailable" ? "News feed unavailable" : "No headline evidence", "meta"));
+        }
+        const price = node("td", money(item.price));
+        if (item.price_date) price.append(node("div", item.price_date + (item.evidence.price_usable ? "" : " · stale"), "meta"));
+        line.append(node("th", item.symbol), decision, node("td", reportNumber.format(item.held_shares)),
+            node("td", item.suggested_shares == null ? "—" : reportNumber.format(item.suggested_shares)), price, reason);
+        line.firstElementChild.scope = "row";
+        return line;
+    }));
+    el("review-detail-title").focus();
+}
+
+async function loadReviews(page = 1) {
+    const request = ++reviewRequest;
+    const params = new URLSearchParams({...reviewFilters, page});
+    const status = el("review-history-status");
+    status.textContent = "Loading run history…";
+    for (const id of ["review-history-table", "review-pagination", "review-detail"]) el(id).hidden = true;
+    try {
+        const {runs, has_next} = await api("news-reviews?" + params);
+        if (request !== reviewRequest) return;
+        reviewPage = page;
+        el("review-history-rows").replaceChildren(...runs.map(run => {
+            const row = node("tr");
+            const state = node("td");
+            state.append(reviewPill(run.status));
+            const details = node("td");
+            const button = node("button", "View decisions", "secondary-button");
+            button.type = "button";
+            button.addEventListener("click", () => openReview(run));
+            details.append(button);
+            row.append(node("td", easternTime.format(new Date(run.time))), node("td", reviewLabel(run.trigger)),
+                state, node("td", run.summary.reviewed_tickers), node("td", run.summary.buy_tickers),
+                node("td", run.summary.sell_tickers), details);
+            return row;
+        }));
+        status.textContent = runs.length ? "" : "No runs match these filters.";
+        el("review-history-table").hidden = !runs.length;
+        el("review-pagination").hidden = page === 1 && !has_next;
+        el("review-page").textContent = "Page " + page;
+        el("review-previous").disabled = page === 1;
+        el("review-next").disabled = !has_next;
+    } catch (error) {
+        if (request === reviewRequest) status.textContent = error.message;
+    }
+}
+
+bind("review-filters", data => {
+    reviewFilters = Object.fromEntries(Object.entries(data).filter(([, value]) => value.trim()));
+    return loadReviews();
+});
+el("reset-review-filters").addEventListener("click", () => {
+    el("review-filters").reset();
+    reviewFilters = {};
+    void loadReviews();
+});
+el("review-previous").addEventListener("click", () => void loadReviews(reviewPage - 1));
+el("review-next").addEventListener("click", () => void loadReviews(reviewPage + 1));
+el("run-news-review").addEventListener("click", async event => {
+    const button = event.currentTarget;
+    const feedback = el("review-feedback");
+    button.disabled = true;
+    feedback.textContent = "Collecting news and analyzing your stocks…";
+    try {
+        await api("news-reviews/run", {});
+        feedback.textContent = Object.keys(reviewFilters).length
+            ? "Run saved. Clear filters if it is outside your current view."
+            : "Run saved. Open its decisions in Run history.";
+        await loadReviews();
+    } catch (error) {
+        feedback.textContent = error.message;
+    } finally {
+        button.disabled = false;
+    }
+});
+
 bind("watch-form", save("watchlist"));
-bind("holding-form", save("holdings"), ["shares", "cost"]);
+el("cancel-holding-edit").addEventListener("click", () => setHoldingEditor());
+bind("holding-form", async data => {
+    if (!(data.shares > 0)) throw Error("Enter positive shares. Use Delete to remove a holding.");
+    const edit = editingHolding;
+    await api("holdings", {...data, ...(edit
+        ? {original_symbol: edit.symbol, original_updated_at: edit.updated_at}
+        : {create_only: true})});
+    if (editingHolding === edit) setHoldingEditor();
+    notice(edit ? "Holding updated." : "Holding added.");
+    await refresh();
+}, ["shares", "cost"]);
 bind("cash-form", save("cash"), ["amount"]);
 bind("plan-form", data => save("plans")({...data, monitor: data.monitor === "on",
     earnings_after: data.earnings_after || null, review_date: data.review_date || null}), ["entry", "exit"]);
@@ -365,6 +535,7 @@ for (const button of document.querySelectorAll("nav button")) {
         show(button.dataset.tab);
         notice("");
         if (button.dataset.tab === "today") void refreshNews();
+        if (button.dataset.tab === "news-reviews") void loadReviews(reviewPage);
         try { await refresh(); } catch (error) { notice(error.message, true); }
     });
 }

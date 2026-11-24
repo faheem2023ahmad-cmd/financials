@@ -38,6 +38,34 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.client.get("/healthz").status_code, 200)
         self.post("holdings", {"symbol": "MU", "shares": -1, "cost": 100}, 422)
 
+    def test_portfolio_rename_conflict_and_delete(self):
+        holding = {"shares": 1.5, "cost": 100}
+        self.post("holdings", {"symbol": "NVIDIA", **holding})
+        original = self.state["holdings"]["NVIDIA"]["updated_at"]
+        self.post("holdings", {"symbol": "NVDA", **holding, "original_symbol": "NVIDIA", "original_updated_at": original})
+        self.assertEqual(set(self.state["holdings"]), {"NVDA"})
+        self.post("holdings", {"symbol": "MU", **holding})
+        self.post("holdings", {"symbol": "MU", **holding, "original_symbol": "NVDA"}, 409)
+        self.assertEqual(set(self.state["holdings"]), {"NVDA", "MU"})
+        self.post("holdings/delete", {"symbol": "NVDA", "original_updated_at": original}, 409)
+        self.post("holdings/delete", {"symbol": "NVDA", "original_updated_at": self.state["holdings"]["NVDA"]["updated_at"]})
+        self.assertEqual(set(self.state["holdings"]), {"MU"})
+
+    def test_news_review_report_filters_and_manual_trigger(self):
+        from datetime import datetime
+
+        with patch("advisor.main.review_history", return_value={"runs": [], "has_next": False}) as history:
+            response = self.client.get("/api/news-reviews", auth=self.auth, params={
+                "symbol": "mu", "start": "2026-11-23T09:00", "end": "2026-11-23T16:00", "page": 2,
+            })
+        self.assertEqual(response.status_code, 200)
+        history.assert_called_once_with("MU", datetime(2026, 11, 23, 9), datetime(2026, 11, 23, 16, 1), 2)
+        self.assertEqual(self.client.get("/api/news-reviews").status_code, 401)
+        with patch("advisor.main.run_review", side_effect=[True, False]) as run:
+            self.post("news-reviews/run", {})
+            self.post("news-reviews/run", {}, 409)
+        self.assertEqual(run.call_args.kwargs["trigger"], "manual")
+
     def test_portfolio_plan_journal_and_paper_are_separate(self):
         self.post("holdings", {"symbol": "GOOGL", "shares": 3, "cost": 180})
         self.post("holdings", {"symbol": "MU", "shares": 3, "cost": 100})

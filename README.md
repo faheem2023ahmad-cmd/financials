@@ -11,7 +11,7 @@ A private, single-user web application for reviewing U.S. stock decisions and tr
 - A seven-day trading review, long-term plan review with due dates and position concentration, and in-app alerts based on connected daily closes.
 - Optional OpenAI explanations and a Jupyter walkthrough that uses the same calculation code.
 
-The app uses a small browser frontend served by FastAPI, so you do not need Node or a separately deployed UI. Data access uses ODBC Driver 18, pyodbc and a dedicated Azure SQL table. The workspace stores one versioned JSON document with an optimistic revision check. It is designed for one private workspace and one application worker. A concurrent write gets a conflict prompt to reload. A team deployment would need per-user access and a different storage model.
+The app uses a browser frontend served by FastAPI and stores data in dedicated Azure SQL tables via ODBC Driver 18 and pyodbc. Holdings, cash, watchlist tickers, plans, paper positions, journal entries, and alerts have separate tables. Journal evidence and historical plan snapshots are kept as JSON on the associated entry. The app uses an optimistic revision check to keep related edits atomic across tables.
 
 ## 1. Prerequisites
 
@@ -21,12 +21,11 @@ Install Python 3.12, [Microsoft ODBC Driver 18](https://learn.microsoft.com/en-u
 
 1. Use an existing Azure SQL Database or create one from **Azure SQL → SQL databases → Create**. Record the logical server name and database name. For a new database, select a tier and region appropriate for the expected usage and cost.
 2. On the logical server, open **Networking**. For a public-endpoint setup, enable selected networks and add your current public client IP as a firewall rule. If the server uses a private endpoint, connect through its approved network and DNS path instead.
-3. Connect to the **target database**, using an administrator. Run `sql/01_schema.sql` in that database. It creates and initializes the application table without changing existing objects.
-4. In the same database, create a dedicated local-development database user and grant access to the application table. Use the SQL below or the templates in `sql/02_app_permissions.sql`. Substitute a strong generated password before execution. SQL password authentication requires a server configuration that permits it.
+3. Stop any app instances before upgrading existing storage. With the administrator connection configured, run `python -m sql.migrate_workspace` once from the project directory. It creates the normalized tables, copies existing data in one transaction, verifies the copied rows, and marks the migration complete. It can also initialize a new database. The original table is retained for verification.
+4. In the same database, create a dedicated local-development user and grant access with the templates in `sql/02_app_permissions.sql`. Substitute a strong generated password before execution. SQL password authentication requires a server configuration that permits it.
 
 ```sql
 CREATE USER [financial_advisor_app] WITH PASSWORD = 'REPLACE_WITH_GENERATED_PASSWORD';
-GRANT SELECT, UPDATE ON OBJECT::dbo.FinancialAdvisorWorkspace TO [financial_advisor_app];
 ```
 
 If the user already exists, run only the grant. On an Entra-only server, use an Entra user with the same table grants. On Windows, an ODBC connection using `Authentication=ActiveDirectoryInteractive;UID=your-user@your-domain` can prompt for sign-in. Use a different database or test workspace for experiments if you want to keep your real journal separate.
@@ -73,7 +72,7 @@ On macOS or Linux use `python3.12 -m venv .venv`, `cp .env.example .env`, and re
 
 Open [http://127.0.0.1:8000](http://127.0.0.1:8000) and sign in with the app username and password, which are separate from your Azure SQL credentials. Open **My Portfolio**, enter 3 shares of GOOGL at a sample cost of $180 and 3 shares of MU at $100. The portfolio shows fictional marks in demo mode. Reopen the app after a restart and verify the figures you entered are still present. Under the scenario calculator, enter 3 shares, a reference price of $90, and a scenario of $81. The result should be a $27 decrease. Under **Journal & Practice** record a paper buy and verify the actual share counts have stayed at 3.
 
-For your own account, use the exact ticker, fractional or whole share count, and average cost shown in your brokerage. A share count of zero removes a holding. Cash is optional and blank clears it. Portfolio P/L is an estimate using the average cost supplied and excludes dividends, fees, realized results and tax-lot details. Brokerage sync, statement imports, and order execution are outside this version.
+For your own account, use the exact ticker, fractional or whole share count, and average cost shown in your brokerage. Use **Edit** to change the ticker or values on an existing row, and **Delete** to remove a position. Cash is optional and blank clears it. Portfolio P/L is an estimate using the average cost supplied and excludes dividends, fees, realized results and tax-lot details. Brokerage sync, statement imports, and order execution are outside this version.
 
 ## 4. Enable the optional services
 
@@ -81,6 +80,7 @@ For your own account, use the exact ticker, fractional or whole share count, and
 - **SEC EDGAR:** In Alpaca mode, set `SEC_USER_AGENT="Financial Advisor your-email@example.com"` using your contact email. EDGAR requires no API key. The app links recent filings and shows USD revenue, net income, and operating income where standard US GAAP tags are available for the reported period. See the [SEC EDGAR APIs](https://www.sec.gov/search-filings/edgar-application-programming-interfaces) and [SEC access guidelines](https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data).
 - **Optional news and earnings:** In Alpaca mode, set `NEWS_PROVIDER=fmp` and/or `EARNINGS_PROVIDER=fmp` with an entitled `FMP_API_KEY` to add either feed. Each defaults to `none`. Unavailable evidence feeds appear as coverage gaps. The earnings rule uses reported earnings from the calendar feed when available.
 - **Today news:** With Alpaca credentials configured, Today shows general financial headlines and a separate feed matched to tickers with positive shares in My Portfolio. Only the ticker symbols are sent to Alpaca for matching. Both tables refresh every minute while Today is visible. [Alpaca News API](https://docs.alpaca.markets/us/reference/news-3)
+- **Scheduled news reviews:** Apply `sql/03_news_reviews.sql` and grant the app login the access listed there. Set `NEWS_REVIEW_ENABLED=true` and optionally `NEWS_REVIEW_INTERVAL_MINUTES` (default `60`) or `NEWS_REVIEW_MODEL` (defaults to `OPENAI_MODEL`, with Structured Outputs support required). The running app attempts the current UTC interval on startup, then runs at each interval boundary. Missed intervals while the server is offline are skipped. Each nonempty run sends a single OpenAI request containing the distinct watchlist and portfolio tickers, headline evidence, latest daily close, held share counts, and recorded cash. It stores the raw model response and portfolio counts in `dbo.NewsReviewRun`, and each ticker's validated opinion, share suggestion, rationale, and evidence in `dbo.NewsReviewDecision`. Buy quantities are limited to recorded cash across the run and sell quantities are limited to held shares. The agent records opinions and places no orders.
 - **FMP:** Set `MARKET_MODE=connected`, `MARKET_PROVIDER=fmp`, and `FMP_API_KEY` to use FMP for daily prices, news, earnings, and quarterly financials. See the [FMP quickstart](https://site.financialmodelingprep.com/developer/docs/quickstart) for endpoint access.
 - **Demo mode:** Set `MARKET_MODE=demo` for sample prices and evidence for GOOG, GOOGL, MU, MSFT and SPY. Connected mode uses a four-calendar-day stale check and monitors daily closes.
 - **OpenAI:** Set `OPENAI_API_KEY` and a chat model with JSON-mode support available to your project in `OPENAI_MODEL`. Restart and try **Ask the Analyst**. The request sends the selected stock evidence, selected plan and that ticker's tracked holding to OpenAI. Use sample holdings or leave the feature disabled if you prefer to avoid sharing those inputs. No key is rendered to the browser.
@@ -118,11 +118,10 @@ Keep ACR admin access disabled. The `.dockerignore` excludes `.env` from the Doc
 2. In Azure Portal create a **Web App** in the resource group with **Publish = Container**, **Operating System = Linux**, and an App Service plan supporting **Always On** (for example Basic B1, subject to availability). Select a temporary public quickstart container if the wizard requires an image before the app identity exists. Turn on **HTTPS Only** and **Always On** in the app's settings. Use one app instance and one Uvicorn worker for this release.
 3. In the app's **Identity** pane enable **System assigned**. In ACR **Access control (IAM)** grant the app identity **AcrPull** for a registry using classic RBAC. If the registry uses ABAC repository permissions, use the corresponding **Container Registry Repository Reader** role. Then configure the main application container via App Service Deployment Center using ACR, tag `financial-advisor:1`, and managed identity. Follow [Microsoft's custom container instructions](https://learn.microsoft.com/en-us/azure/app-service/configure-custom-container) for the portal's current image settings. If the portal offers the sidecar-based container flow, set the main container target port to `8000`. With the classic container flow, set `WEBSITES_PORT=8000` as an app setting.
 4. In App Service **Properties**, copy the outbound IP addresses. In Azure SQL logical server **Networking**, allow the relevant outbound IPs as individual firewall rules if using the public SQL endpoint. Check the additional possible IPs before a tier or infrastructure change. If SQL uses private access, configure VNet integration and private DNS for the SQL endpoint instead. See [App Service outbound IP addresses](https://learn.microsoft.com/en-us/azure/app-service/app-service-ip-addresses).
-5. Connect to the target Azure SQL database as its Entra administrator. Run the schema if needed, then create the app identity's user using the actual identity name and grant only the application-table permissions:
+5. As the Azure SQL administrator, initialize the database with the migration in section 2. Then create the app identity's user using the actual identity name and apply the grants in `sql/02_app_permissions.sql`:
 
 ```sql
 CREATE USER [REPLACE_WITH_APP_SERVICE_NAME] FROM EXTERNAL PROVIDER;
-GRANT SELECT, UPDATE ON OBJECT::dbo.FinancialAdvisorWorkspace TO [REPLACE_WITH_APP_SERVICE_NAME];
 ```
 
 6. In App Service **Environment variables → App settings**, add the settings below. Enter the real settings directly in the portal or configure Key Vault references. Generate a unique long app password. Use the same database if you intend the Azure and local apps to view the same workspace. Stop your local alert worker when the Azure worker takes over.
@@ -144,7 +143,7 @@ GRANT SELECT, UPDATE ON OBJECT::dbo.FinancialAdvisorWorkspace TO [REPLACE_WITH_A
 | ALERT_INTERVAL_SECONDS | `900` by default |
 
 7. Save changes and restart the app. For a private endpoint or otherwise restricted site, use the appropriate access path. You can add App Service inbound access restrictions for known client networks. Open the default hostname shown on **Overview** using HTTPS. Check `/healthz`, sign in, then load **Today** and **My Portfolio**. The health endpoint checks that the process is responding. Successful sign-in plus a workspace load and a test write verify SQL access. Under **Health check**, you can use `/healthz` for process availability.
-8. Upgrade by building a new tag with `az acr build --registry $acr --image financial-advisor:2 .` and changing the image tag in Deployment Center. Keep the prior tag available to roll back. Use Azure SQL backups or point-in-time restore for application data. The schema script creates a dedicated table and includes no destructive cleanup.
+8. Upgrade by building a new tag with `az acr build --registry $acr --image financial-advisor:2 .` and changing the image tag in Deployment Center. Apply any storage migrations and permissions before starting the new app. Use Azure SQL backups or point-in-time restore for application data.
 
 ## 7. Troubleshooting
 
