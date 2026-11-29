@@ -65,6 +65,11 @@ canvas { display: block; width: 100%; height: auto; background: #f4f8f5; border-
 .report-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin: 16px 0; }
 .report-metrics div { background: #f3f7f4; border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px; }
 .report-metrics strong { display: block; font-size: 18px; }
+.portfolio-heading { margin: 0 0 8px; }
+.portfolio-heading h2 { margin: 0; }
+#portfolio-summary strong { font-size: clamp(18px, 2.2vw, 25px); overflow-wrap: anywhere; }
+.portfolio-gain { color: #145235; }
+.portfolio-loss { color: #842d27; }
 .decision-table td:last-child { min-width: 230px; width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .decision-table details { margin-top: 8px; }
 .decision-table details ul { margin: 6px 0; padding-left: 18px; }

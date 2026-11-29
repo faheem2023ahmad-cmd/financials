@@ -18,7 +18,7 @@ from starlette.concurrency import run_in_threadpool
 
 from . import store
 from .analysis import analyze, explain, plan_check, prices, ticker, valuation
-from .market_sources import alpaca_news
+from .market_sources import alpaca_news, portfolio_trades
 from .news_review import monitor_reviews, review_history, run_review
 
 load_dotenv()
@@ -269,20 +269,23 @@ def analyst(body: AnalystQuery):
 @app.get("/api/portfolio", dependencies=[Depends(require_user)])
 def portfolio():
     state, _ = store.read()
+    holdings = state.get("holdings", {})
+    market_mode = mode()
+    trades = portfolio_trades(tuple(holdings)) if market_mode == "connected" else {}
     output = []
-    for symbol, holding in state.get("holdings", {}).items():
-        mark = None
-        as_of = None
-        stale = False
-        try:
-            row = prices(symbol, mode())[-1]
-            mark, as_of = row["close"], row["date"]
-            stale = mode() == "connected" and (datetime.now(timezone.utc).date() - date.fromisoformat(as_of)).days > 4
-        except ValueError:
-            pass
+    for symbol, holding in holdings.items():
+        trade = trades.get(symbol, {})
+        mark, as_of, stale = trade.get("price"), trade.get("time"), trade.get("stale", False)
+        if market_mode == "demo":
+            try:
+                row = prices(symbol, market_mode)[-1]
+                mark, as_of = row["close"], row["date"]
+            except ValueError:
+                pass
         output.append({"symbol": symbol, **holding, "price": mark, "as_of": as_of, "stale": stale,
+                       "price_feed": trade.get("feed"),
                        **valuation(holding["shares"], holding["cost"], mark)})
-    return {"rows": output, "cash": state.get("cash"), "mode": mode()}
+    return {"rows": output, "cash": state.get("cash"), "mode": market_mode}
 
 
 class Scenario(BaseModel):

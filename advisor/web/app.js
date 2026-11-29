@@ -258,19 +258,28 @@ async function deleteHolding(item) {
     await refresh();
 }
 
+let portfolioRequest = 0;
+
 async function refreshPortfolio() {
+    const request = ++portfolioRequest;
     const result = await api("portfolio");
+    if (request !== portfolioRequest) return;
     const rows = result.rows;
     const table = node("table");
     const head = table.createTHead().insertRow();
-    for (const label of ["Holding", "Shares", "Avg. cost", "Price / date", "Value", "Unrealized P/L", "Updated", "Actions"]) {
+    for (const label of ["Holding", "Shares", "Avg. cost", "Price / time (ET)", "Value", "Unrealized P/L", "Updated", "Actions"]) {
         head.append(node("th", label));
     }
     const body = table.createTBody();
     for (const item of rows) {
         const line = body.insertRow();
+        const priceTime = item.price_feed ? easternTime.format(new Date(item.as_of)) : item.as_of;
+        const price = item.price == null ? "Unavailable" : [
+            money(item.price), priceTime, item.price_feed?.replace("_", " ").toUpperCase(),
+            item.stale ? "Stale" : null,
+        ].filter(Boolean).join(" · ");
         for (const value of [item.symbol, item.shares, money(item.cost),
-            item.price == null ? "Unavailable" : money(item.price) + " · " + item.as_of + (item.stale ? " (stale)" : ""),
+            price,
             money(item.value), money(item.pnl) + " · " + percent(item.pnl_pct), item.updated_at]) line.insertCell().textContent = value;
         const remove = action("Delete", () => deleteHolding(item));
         remove.className = "holding-delete";
@@ -285,16 +294,33 @@ async function refreshPortfolio() {
             action("Add preview", () => fields(el("allocation-form"), {symbol: item.symbol, price: item.price})));
     }
     const complete = rows.length > 0 && rows.every(item => item.value != null && !item.stale);
+    const invested = rows.reduce((sum, item) => sum + item.basis, 0);
     const total = rows.reduce((sum, item) => sum + (item.value ?? 0), 0);
     const pnl = rows.reduce((sum, item) => sum + (item.pnl ?? 0), 0);
+    const missing = rows.filter(item => item.value == null || item.stale).map(item => item.symbol);
+    const worth = complete ? total : rows.length ? null : 0;
+    const metrics = [
+        ["Total invested", invested],
+        ["Current holdings value", worth],
+        ["Unrealized profit / loss", complete || !rows.length ? pnl : null, true],
+    ];
+    if (result.cash != null) metrics.push(["Total value including cash", worth == null ? null : worth + result.cash]);
+    el("portfolio-summary").replaceChildren(...metrics.map(([label, value, isPnl]) => {
+        const tile = node("div");
+        const sign = isPnl && value > 0 ? "+" : "";
+        const tone = isPnl && value ? (value > 0 ? "portfolio-gain" : "portfolio-loss") : "";
+        tile.append(node("span", label, "meta"), node("strong", sign + money(value), tone));
+        if (isPnl && value != null && invested > 0) {
+            tile.append(node("span", sign + percent(100 * value / invested), "meta " + tone));
+        }
+        return tile;
+    }));
+    el("portfolio-prices-status").textContent = !rows.length ? "Add a holding to see its market value." :
+        missing.length ? "Full totals are unavailable until these holdings have usable prices: " + missing.join(", ") :
+        result.mode === "demo" ? "Demo prices are fictional." : "Latest available trades from Alpaca, including extended hours when available.";
     const wrap = node("div", null, "table-wrap");
     wrap.append(table);
-    el("holdings").replaceChildren(node("p", complete ?
-        "Tracked holdings " + money(total) + " · Unrealized P/L " + money(pnl) +
-        (result.cash == null ? "" : " · Tracked value including cash " + money(total + result.cash)) :
-        rows.length ? "Totals unavailable while a position has a missing or stale quote." : "No positions recorded."),
-        node("p", result.mode === "demo" ? "Valuations use fictional prices in demo mode." : "Values use provider daily closes.", "meta"),
-        wrap);
+    el("holdings").replaceChildren(rows.length ? wrap : node("p", "No positions recorded.", "meta"));
     const plans = Object.values(workspace.state.plans || {}).filter(plan => plan.horizon === "invest");
     const today = new Date().toISOString().slice(0, 10);
     list("monthly", [
@@ -306,6 +332,19 @@ async function refreshPortfolio() {
             [row("Concentration unavailable", "Add positions with usable prices.")]),
     ]);
 }
+
+el("refresh-portfolio-prices").addEventListener("click", async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    el("portfolio-prices-status").textContent = "Refreshing prices…";
+    try {
+        await refreshPortfolio();
+    } catch (error) {
+        el("portfolio-prices-status").textContent = "Refresh failed. " + error.message;
+    } finally {
+        button.disabled = false;
+    }
+});
 
 function bind(id, callback, numeric = []) {
     const form = el(id);
@@ -347,6 +386,45 @@ function reviewPill(value) {
     return node("span", reviewLabel(value), "report-pill " + (value || ""));
 }
 
+function tradeCheckDetails(evidence) {
+    const technical = evidence.technical;
+    if (!technical) return null;
+    const setup = technical.setup;
+    const exposure = evidence.portfolio_exposure || {};
+    const details = node("details");
+    const checks = node("ul");
+    const add = (label, value) => {
+        if (value != null) checks.append(node("li", label + " · " + value));
+    };
+    details.append(node("summary", "Market, risk and portfolio checks"), checks);
+    if (technical.change_since_daily_close_pct != null) add("Move from last daily close", percent(technical.change_since_daily_close_pct));
+    if (technical.daily_volatility_20_pct != null) add("Daily volatility (20 sessions)", percent(technical.daily_volatility_20_pct));
+    if (technical.last_daily_volume_ratio != null) add("Daily volume vs. recent average", technical.last_daily_volume_ratio + "×");
+    if (technical.average_daily_dollar_volume_proxy != null) add("Average daily dollar volume", money(technical.average_daily_dollar_volume_proxy));
+    for (const comparison of [evidence.market_comparison, evidence.sector_comparison]) {
+        if (comparison) add(comparison.symbol + " five-session comparison",
+            percent(comparison.stock_return_pct) + " stock · " + percent(comparison.benchmark_return_pct) + " benchmark");
+    }
+    if (exposure.holding_weight_pct != null) add("Holding weight", percent(exposure.holding_weight_pct));
+    if (exposure.identified_sector_weight_pct != null) add("Identified sector weight", percent(exposure.identified_sector_weight_pct));
+    if (exposure.positions_without_sector) add("Holdings without a sector mapping", exposure.positions_without_sector);
+    if (setup.saved_entry_ceiling != null) add("Saved entry ceiling", money(setup.saved_entry_ceiling));
+    if (setup.upside_level != null) add("Reference upside level", money(setup.upside_level) + " · " + setup.upside_source);
+    if (setup.downside_level != null) add("Reference downside level", money(setup.downside_level) + " · " + setup.downside_source);
+    if (setup.reward_to_risk != null) add("Reward to planned downside", setup.reward_to_risk + ":1");
+    if (setup.planned_downside_per_share != null) add("Planned downside per share", money(setup.planned_downside_per_share));
+    if (evidence.max_planned_loss_usd != null) add("Configured planned loss limit", money(evidence.max_planned_loss_usd));
+    add("Saved invalidation", setup.saved_invalidation);
+    for (const event of [...(evidence.upcoming_earnings || []), ...(evidence.economic_events || [])]) {
+        const line = node("li");
+        line.append(linkFor(event), node("span", " · " + event.date, "meta"));
+        checks.append(line);
+    }
+    for (const constraint of evidence.buy_constraints || []) add("Buy check", constraint);
+    for (const gap of evidence.gaps || []) add("Coverage gap", gap);
+    return details;
+}
+
 function openReview(run) {
     el("review-detail").hidden = false;
     el("review-detail-meta").textContent = easternTime.format(new Date(run.time)) + " · " +
@@ -370,14 +448,15 @@ function openReview(run) {
         decision.append(reviewPill(item.decision || item.status));
         const reason = node("td", item.description);
         const sources = item.evidence.cited_sources || [];
-        const stories = item.evidence.news || [];
+        const stories = [...(item.evidence.news || []), ...(item.evidence.company_evidence || [])];
         if (stories.length) {
             const details = node("details");
-            details.append(node("summary", "News evidence (" + stories.length + ")"));
+            details.append(node("summary", "Company evidence (" + stories.length + ")"));
             const links = node("ul");
             stories.forEach(story => {
                 const entry = node("li");
-                entry.append(linkFor(story), node("span", " · " + easternTime.format(new Date(story.published)) +
+                const date = story.published ? easternTime.format(new Date(story.published)) : story.date;
+                entry.append(linkFor(story), node("span", " · " + date +
                     (sources.some(source => source.id === story.id) ? " · Cited" : ""), "meta"));
                 links.append(entry);
             });
@@ -386,8 +465,16 @@ function openReview(run) {
         } else {
             reason.append(node("p", item.evidence.news_status === "unavailable" ? "News feed unavailable" : "No headline evidence", "meta"));
         }
+        const checks = tradeCheckDetails(item.evidence);
+        if (checks) reason.append(checks);
         const price = node("td", money(item.price));
-        if (item.price_date) price.append(node("div", item.price_date + (item.evidence.price_usable ? "" : " · stale"), "meta"));
+        if (item.evidence.price_time) {
+            price.append(node("div", easternTime.format(new Date(item.evidence.price_time)), "meta"),
+                node("div", "Alpaca " + item.evidence.price_feed.toUpperCase() +
+                    (item.evidence.price_usable ? "" : " · older trade"), "meta"));
+        } else if (item.price_date) {
+            price.append(node("div", item.price_date + " · daily close" + (item.evidence.price_usable ? "" : " · stale"), "meta"));
+        }
         line.append(node("th", item.symbol), decision, node("td", reportNumber.format(item.held_shares)),
             node("td", item.suggested_shares == null ? "—" : reportNumber.format(item.suggested_shares)), price, reason);
         line.firstElementChild.scope = "row";

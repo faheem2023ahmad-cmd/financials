@@ -1,6 +1,8 @@
 import os
 import re
 import time
+import math
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from threading import Lock
@@ -75,6 +77,49 @@ def alpaca_bars(symbol):
     return _alpaca_bars(symbol, alpaca_feed(), int(time.time()) // 300)
 
 
+def _latest_trades(symbols, feed, headers):
+    try:
+        response = httpx.get(
+            "https://data.alpaca.markets/v2/stocks/trades/latest",
+            headers=headers, params={"symbols": ",".join(symbols), "feed": feed}, timeout=8,
+        )
+        response.raise_for_status()
+        trades = response.json().get("trades")
+        return trades if isinstance(trades, dict) else {}
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return {}
+
+
+def portfolio_trades(symbols):
+    if not symbols:
+        return {}
+    try:
+        headers = _alpaca_headers()
+    except ValueError:
+        return {}
+    feeds = tuple(dict.fromkeys((alpaca_feed(), "iex", "delayed_sip", "overnight")))
+    latest = {}
+    now = datetime.now(timezone.utc)
+    with ThreadPoolExecutor(max_workers=len(feeds)) as pool:
+        batches = pool.map(lambda feed: _latest_trades(symbols, feed, headers), feeds)
+        for feed, trades in zip(feeds, batches):
+            for symbol in symbols:
+                try:
+                    trade = trades[symbol]
+                    price = trade["p"]
+                    timestamp = datetime.fromisoformat(trade["t"])
+                    age = now - timestamp
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if type(price) not in {int, float} or price <= 0 or not math.isfinite(price):
+                    continue
+                if age < -timedelta(minutes=1):
+                    continue
+                if symbol not in latest or timestamp > latest[symbol]["time"]:
+                    latest[symbol] = {"price": price, "time": timestamp, "feed": feed, "stale": age > timedelta(days=4)}
+    return latest
+
+
 def safe_url(value):
     if not isinstance(value, str):
         return None
@@ -145,7 +190,7 @@ def _sec_json(url, user_agent, cache_bucket):
         with _sec_lock:
             time.sleep(max(0, 0.2 - (time.monotonic() - _sec_last_request)))
             _sec_last_request = time.monotonic()
-            response = httpx.get(url, headers={"User-Agent": user_agent, "Accept": "application/json"}, timeout=8)
+        response = httpx.get(url, headers={"User-Agent": user_agent, "Accept": "application/json"}, timeout=8)
         response.raise_for_status()
         data = response.json()
         if isinstance(data, dict):
@@ -210,30 +255,47 @@ def _financials(data, cik):
     return rows
 
 
-def edgar_evidence(symbol):
-    rows = []
-    gaps = []
+def _sec_company(symbol):
     user_agent = os.getenv("SEC_USER_AGENT", "").strip()
     if not user_agent:
-        return rows, gaps + ["Set SEC_USER_AGENT to enable SEC filings and financials"]
+        raise ValueError("Set SEC_USER_AGENT to enable SEC filings and financials")
     try:
         tickers = _sec_json("https://www.sec.gov/files/company_tickers.json", user_agent, int(time.time()) // 86400)
         cik = next(int(item["cik_str"]) for item in tickers.values() if item["ticker"].replace("-", ".") == symbol.replace("-", "."))
     except StopIteration:
-        return rows, gaps + ["No SEC EDGAR company mapping found for this ticker"]
+        raise ValueError("No SEC EDGAR company mapping found for this ticker") from None
     except (KeyError, TypeError, ValueError):
-        return rows, gaps + ["SEC EDGAR ticker lookup unavailable"]
+        raise ValueError("SEC EDGAR ticker lookup unavailable") from None
+    return cik, user_agent
+
+
+def edgar_company_review(symbol):
+    try:
+        cik, user_agent = _sec_company(symbol)
+    except ValueError as exc:
+        return None, [], [str(exc)]
     bucket = int(time.time()) // 3600
-    for label, url, parse in (
-        ("filings", f"https://data.sec.gov/submissions/CIK{cik:010d}.json", _filings),
-        ("reported financials", f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json", _financials),
-    ):
-        try:
-            items = parse(_sec_json(url, user_agent, bucket), cik)
-        except (AttributeError, KeyError, TypeError, ValueError):
-            gaps.append(f"SEC EDGAR {label} unavailable")
-            continue
-        if not items:
-            gaps.append(f"No SEC EDGAR {label} returned")
-        rows.extend(items)
+    rows, gaps, industry = [], [], None
+    try:
+        submissions = _sec_json(f"https://data.sec.gov/submissions/CIK{cik:010d}.json", user_agent, bucket)
+        industry = {"sic": submissions.get("sic"), "description": submissions.get("sicDescription")}
+        filings = _filings(submissions, cik)
+        rows.extend(filings)
+        if not filings:
+            gaps.append("No SEC EDGAR filings returned")
+    except (AttributeError, TypeError, ValueError):
+        gaps.append("SEC EDGAR filings unavailable")
+    try:
+        facts = _sec_json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json", user_agent, bucket)
+        financials = _financials(facts, cik)
+        rows.extend(financials)
+        if not financials:
+            gaps.append("No SEC EDGAR reported financials returned")
+    except (AttributeError, TypeError, ValueError):
+        gaps.append("SEC EDGAR reported financials unavailable")
+    return industry, rows, gaps
+
+
+def edgar_evidence(symbol):
+    _, rows, gaps = edgar_company_review(symbol)
     return rows, gaps

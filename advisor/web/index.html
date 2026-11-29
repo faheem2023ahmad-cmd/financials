@@ -43,6 +43,12 @@
 <form id="ask-form"><label>Question<textarea name="question" rows="3" required maxlength="1200" placeholder="What matters for my plan before earnings?"></textarea></label><button id="ask-button">Ask</button></form><div id="answer" aria-live="polite"></div></article></div>
 <article><h2>Evidence</h2><div id="evidence"></div></article></div></section>
 <section id="portfolio" hidden><h1>My Portfolio</h1>
+<article aria-labelledby="portfolio-summary-title">
+  <div class="report-heading portfolio-heading"><h2 id="portfolio-summary-title">Portfolio value</h2>
+    <button id="refresh-portfolio-prices" type="button">Refresh prices</button></div>
+  <div id="portfolio-summary" class="report-metrics"></div>
+  <p id="portfolio-prices-status" class="meta" role="status"></p>
+</article>
 <div class="grid"><article id="holding-editor"><h2 id="holding-title">Add a holding</h2><form id="holding-form">
 <label>Ticker<input name="symbol" required maxlength="12"></label><label>Shares<input name="shares" type="number" min="0" step="any" required></label>
 <label>Average cost per share<input name="cost" type="number" min="0" step="any" required></label>
@@ -101,7 +107,7 @@
     <p id="review-decisions-empty" class="meta" hidden>No ticker decisions in this run.</p>
     <div class="table-wrap">
       <table class="report-table decision-table" id="review-decision-table">
-        <thead><tr><th scope="col">Ticker</th><th scope="col">Decision</th><th scope="col">Held</th><th scope="col">Suggested shares</th><th scope="col">Daily close</th><th scope="col">Rationale and evidence</th></tr></thead>
+        <thead><tr><th scope="col">Ticker</th><th scope="col">Decision</th><th scope="col">Held</th><th scope="col">Suggested shares</th><th scope="col">Price at review</th><th scope="col">Rationale and evidence</th></tr></thead>
         <tbody id="review-decision-rows"></tbody>
       </table>
     </div>

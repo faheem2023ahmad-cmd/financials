@@ -1,6 +1,7 @@
 import copy
 import os
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import httpx
@@ -37,6 +38,31 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.client.get("/", auth=self.auth).status_code, 200)
         self.assertEqual(self.client.get("/healthz").status_code, 200)
         self.post("holdings", {"symbol": "MU", "shares": -1, "cost": 100}, 422)
+
+    def test_portfolio_selects_newest_trade_per_holding(self):
+        now = datetime.now(timezone.utc)
+        old = (now - timedelta(days=5)).isoformat()
+        recent = (now - timedelta(minutes=2)).isoformat()
+        self.state["holdings"] = {
+            symbol: {"shares": 2, "cost": 10, "updated_at": recent} for symbol in ("MU", "NVDA", "MSFT")
+        }
+        batches = {
+            "iex": {"MU": {"p": 11, "t": old}, "NVDA": {"p": 15, "t": old}},
+            "overnight": {"MU": {"p": 12, "t": recent}},
+        }
+        settings = {"MARKET_MODE": "connected", "ALPACA_DATA_FEED": "iex"}
+        with (
+            patch.dict(os.environ, settings),
+            patch.object(market_sources, "_alpaca_headers", return_value={}),
+            patch.object(market_sources, "_latest_trades", side_effect=lambda symbols, feed, headers: batches.get(feed, {})) as trades,
+        ):
+            response = self.client.get("/api/portfolio", auth=self.auth)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(all(call.args[0] == ("MU", "NVDA", "MSFT") for call in trades.call_args_list))
+        rows = {row["symbol"]: row for row in response.json()["rows"]}
+        self.assertEqual((rows["MU"]["price_feed"], rows["MU"]["basis"], rows["MU"]["pnl"]), ("overnight", 20, 4))
+        self.assertTrue(rows["NVDA"]["stale"])
+        self.assertIsNone(rows["MSFT"]["value"])
 
     def test_portfolio_rename_conflict_and_delete(self):
         holding = {"shares": 1.5, "cost": 100}
