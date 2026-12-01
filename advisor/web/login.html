@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in | Financial Advisor</title>
+  <link rel="stylesheet" href="/assets/style.css">
+  <script defer src="/assets/login.js"></script>
+</head>
+<body class="auth-page">
+  <main class="auth-layout">
+    <aside class="auth-identity">
+      <strong>Financial Advisor</strong>
+      <p>Your investment decision workspace.</p>
+    </aside>
+    <section class="auth-panel" aria-labelledby="auth-title">
+      <div class="auth-tabs" aria-label="Account options">
+        <button id="show-login" type="button" aria-pressed="true">Sign in</button>
+        <button id="show-register" type="button" aria-pressed="false">Register</button>
+      </div>
+      <h1 id="auth-title">Sign in</h1>
+      <p id="auth-intro" class="meta">Access your portfolio and review history.</p>
+      <p id="auth-status" role="status" aria-live="polite"></p>
+      <form id="login">
+        <label>Username or email<input name="identity" autocomplete="username" required maxlength="254"></label>
+        <label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="128"></label>
+        <button>Sign in</button>
+      </form>
+      <form id="register" hidden>
+        <label>Username<input name="username" autocomplete="username" required minlength="3" maxlength="40"></label>
+        <label>Email<input name="email" type="email" autocomplete="email" required maxlength="254"></label>
+        <label>Last name<input name="last_name" autocomplete="family-name" required maxlength="80"></label>
+        <label>Phone (optional)<input name="phone" type="tel" autocomplete="tel" maxlength="32"></label>
+        <label>Password (at least 12 characters)<input name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="128"></label>
+        <button>Create account</button>
+      </form>
+      <form id="verify" hidden>
+        <label>Verification code<input name="code" autocomplete="one-time-code" spellcheck="false" required maxlength="64"></label>
+        <button>Verify email</button>
+        <button id="resend-code" type="button" class="secondary-button">Send a new code</button>
+      </form>
+      <form id="change_password" hidden>
+        <label>New password (at least 12 characters)<input name="new_password" type="password" autocomplete="new-password" minlength="12" maxlength="128" required></label>
+        <button>Set password and continue</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

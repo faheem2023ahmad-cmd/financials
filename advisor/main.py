@@ -1,8 +1,7 @@
 import asyncio
 import logging
 import os
-import secrets
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, closing, suppress
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -10,20 +9,18 @@ from uuid import uuid4
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import store
+from . import accounts, store
 from .analysis import analyze, explain, plan_check, prices, ticker, valuation
 from .market_sources import alpaca_news, portfolio_trades
 from .news_review import monitor_reviews, review_history, run_review
 
 load_dotenv()
 web = Path(__file__).parent / "web"
-security = HTTPBasic(auto_error=False)
 
 
 def now():
@@ -37,17 +34,18 @@ def mode():
     return value
 
 
-def require_user(credentials: HTTPBasicCredentials | None = Depends(security)):
-    password = os.getenv("APP_PASSWORD")
-    if not password:
-        raise HTTPException(503, "Set APP_PASSWORD to enable the workspace.")
-    user = os.getenv("APP_USERNAME", "advisor")
-    if credentials:
-        user_ok = secrets.compare_digest(credentials.username.encode(), user.encode())
-        password_ok = secrets.compare_digest(credentials.password.encode(), password.encode())
-        if user_ok and password_ok:
-            return
-    raise HTTPException(401, "Sign in to the workspace.", headers={"WWW-Authenticate": 'Basic realm="Financial Advisor"'})
+async def require_user(request: Request):
+    user = await run_in_threadpool(accounts.session_user, request.cookies.get(accounts.COOKIE))
+    if not user or user["must_change_password"]:
+        raise HTTPException(401, "Sign in to the workspace.")
+    with store.for_user(user["id"]):
+        yield user
+
+
+def require_admin(user=Depends(require_user)):
+    if not user["admin"]:
+        raise HTTPException(403, "Administrator access required.")
+    return user
 
 
 def snapshot(symbol, horizon):
@@ -93,8 +91,13 @@ async def monitor():
     interval = max(60, int(os.getenv("ALERT_INTERVAL_SECONDS", "900")))
     while True:
         try:
-            await run_in_threadpool(run_alerts)
-        except (store.StoreError, store.Conflict, ValueError):
+            for user_id in await run_in_threadpool(store.active_users):
+                with store.for_user(user_id):
+                    try:
+                        await run_in_threadpool(run_alerts)
+                    except (store.StoreError, store.Conflict, ValueError):
+                        logging.getLogger(__name__).warning("An alert check was deferred for one workspace.")
+        except Exception:
             logging.getLogger(__name__).warning("Alert check deferred. Check configuration or retry next interval.")
         await asyncio.sleep(interval)
 
@@ -120,6 +123,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Financial Advisor", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.include_router(accounts.router)
 app.mount("/assets", StaticFiles(directory=web), name="assets")
 
 
@@ -157,15 +161,23 @@ def health():
     return {"status": "up"}
 
 
-@app.get("/", dependencies=[Depends(require_user)])
-def index():
+@app.get("/login")
+def login_page():
+    return FileResponse(web / "login.html")
+
+
+@app.get("/")
+def index(request: Request):
+    user = accounts.session_user(request.cookies.get(accounts.COOKIE))
+    if not user or user["must_change_password"]:
+        return RedirectResponse("/login", status_code=303)
     return FileResponse(web / "index.html")
 
 
-@app.get("/api/workspace", dependencies=[Depends(require_user)])
-def workspace():
+@app.get("/api/workspace")
+def workspace(user=Depends(require_user)):
     state, _ = store.read()
-    return {"state": state, "mode": mode(), "analyst": bool(os.getenv("OPENAI_API_KEY"))}
+    return {"state": state, "mode": mode(), "analyst": bool(os.getenv("OPENAI_API_KEY")), "user": user}
 
 
 @app.get("/api/news", dependencies=[Depends(require_user)])
@@ -286,6 +298,49 @@ def portfolio():
                        "price_feed": trade.get("feed"),
                        **valuation(holding["shares"], holding["cost"], mark)})
     return {"rows": output, "cash": state.get("cash"), "mode": market_mode}
+
+
+@app.get("/api/admin/users", dependencies=[Depends(require_admin)])
+def admin_users():
+    with closing(store.connection()) as conn:
+        rows = conn.execute(
+            "SELECT u.UserId, u.Username, u.Email, u.LastName, u.Phone, u.IsAdmin, u.IsEnabled, u.VerifiedAt, "
+            "(SELECT COUNT(*) FROM dbo.AdvisorSession s WHERE s.UserId=u.UserId AND s.ExpiresAt>SYSUTCDATETIME()) "
+            "FROM dbo.AdvisorUser u ORDER BY u.Username"
+        )
+        return [{"id": row[0], "username": row[1], "email": row[2], "last_name": row[3], "phone": row[4],
+                 "admin": bool(row[5]), "enabled": bool(row[6]), "verified": row[7] is not None,
+                 "sessions": row[8]} for row in rows]
+
+
+@app.get("/api/admin/users/{user_id}/portfolio", dependencies=[Depends(require_admin)])
+def admin_portfolio(user_id: int):
+    with closing(store.connection()) as conn:
+        if not conn.execute("SELECT 1 FROM dbo.AdvisorUser WHERE UserId=?", user_id).fetchone():
+            raise HTTPException(404, "Account not found.")
+    with store.for_user(user_id):
+        return portfolio()
+
+
+class SecurityAction(BaseModel):
+    enabled: bool | None = None
+    revoke_sessions: bool = False
+
+
+@app.post("/api/admin/users/{user_id}/security")
+def admin_security(user_id: int, body: SecurityAction, admin=Depends(require_admin)):
+    if user_id == admin["id"]:
+        raise ValueError("Use Sign out to close your own session.")
+    with closing(store.connection()) as conn:
+        cursor = conn.execute("SELECT 1 FROM dbo.AdvisorUser WITH (UPDLOCK,HOLDLOCK) WHERE UserId=?", user_id)
+        if not cursor.fetchone():
+            raise HTTPException(404, "Account not found.")
+        if body.enabled is not None:
+            conn.execute("UPDATE dbo.AdvisorUser SET IsEnabled=? WHERE UserId=?", body.enabled, user_id)
+        if body.revoke_sessions or body.enabled is False:
+            conn.execute("DELETE FROM dbo.AdvisorSession WHERE UserId=?", user_id)
+        conn.commit()
+    return {"saved": True}
 
 
 class Scenario(BaseModel):

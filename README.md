@@ -1,6 +1,6 @@
 # Financial Advisor
 
-A private, single-user web application for reviewing U.S. stock decisions and tracking manually entered brokerage holdings. The browser UI, API, in-app rule monitor and shared notebook analysis run from one codebase. Azure SQL is required for application persistence in both demo and connected mode.
+A web application for reviewing U.S. stock decisions and tracking manually entered brokerage holdings. Verified users have separate portfolios and review histories. The browser UI, API, in-app rule monitor and shared notebook analysis run from one codebase. Azure SQL is required for application persistence in both demo and connected mode.
 
 ## What is included
 
@@ -44,8 +44,8 @@ Open `.env` in a local editor. Use the actual names and credentials. Enclose pas
 
 ```dotenv
 AZURE_SQL_CONNECTION_STRING="Driver={ODBC Driver 18 for SQL Server};Server=tcp:YOUR_SERVER.database.windows.net,1433;Database=YOUR_DATABASE;UID=financial_advisor_app;PWD={YOUR_DB_PASSWORD};Encrypt=yes;TrustServerCertificate=no;Connection Timeout=10;"
-APP_USERNAME=advisor
-APP_PASSWORD="REPLACE_WITH_A_DIFFERENT_LONG_RANDOM_PASSWORD"
+SMTP_USERNAME=
+SMTP_APP_PASSWORD=
 MARKET_MODE=connected
 MARKET_PROVIDER=alpaca
 ALPACA_API_KEY=PKCTXMDRIG7UTUCNFTB7RW2CAW
@@ -59,6 +59,10 @@ OPENAI_MODEL=gpt-4o-mini
 FMP_API_KEY=
 ALERT_INTERVAL_SECONDS=900
 ```
+
+After preparing the workspace schema and news review tables, run `python -m sql.migrate_users` with `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_LAST_NAME`, and `BOOTSTRAP_ADMIN_PHONE` set in the shell. The migration retains the original rows and copies them to the `faheem` administrator. The temporary password is written to `.venv/faheem-local-login.txt`. The administrator verifies the email and changes that password before opening the workspace.
+
+For Gmail delivery, set `SMTP_USERNAME` and `SMTP_APP_PASSWORD` in the local environment. Users activate their registered accounts by entering an emailed code. Administrators can view portfolios and manage account access from **Users & Security**.
 
 Test and start:
 
@@ -100,7 +104,7 @@ Open `agent.ipynb`, select the project environment if prompted, and run all cell
 
 ## 6. Deploy to Linux Azure App Service
 
-This walkthrough uses a private Azure Container Registry, an App Service system-assigned identity for registry pulls and SQL access, and the same one-user login over HTTPS. App Service and SQL may be in different resource groups. Keep the SQL server administrator configured for Microsoft Entra so you can create the workload's database principal.
+This walkthrough uses a private Azure Container Registry, an App Service system-assigned identity for registry pulls and SQL access, and account sign-in over HTTPS. App Service and SQL may be in different resource groups. Keep the SQL server administrator configured for Microsoft Entra so you can create the workload's database principal.
 
 1. From the extracted project directory, sign in with `az login` and select your subscription with `az account set --subscription "<subscription>"`. In PowerShell, choose globally unique names and an available region:
 
@@ -131,7 +135,7 @@ CREATE USER [REPLACE_WITH_APP_SERVICE_NAME] FROM EXTERNAL PROVIDER;
 |---|---|
 | AZURE_SQL_CONNECTION_STRING | `Driver={ODBC Driver 18 for SQL Server};Server=tcp:YOUR_SERVER.database.windows.net,1433;Database=YOUR_DATABASE;Authentication=ActiveDirectoryMsi;Encrypt=yes;TrustServerCertificate=no;Connection Timeout=10;` |
 | APP_USERNAME | Your chosen sign-in name |
-| APP_PASSWORD | Your generated app password |
+| SMTP_USERNAME, SMTP_APP_PASSWORD | Gmail sender and its App Password for email verification |
 | MARKET_MODE | Start with `demo`; use `connected` after provisioning the provider |
 | MARKET_PROVIDER | `alpaca` (default, with SEC EDGAR evidence) or `fmp` |
 | ALPACA_API_KEY, ALPACA_API_SECRET | Alpaca credentials for connected prices |
@@ -150,7 +154,7 @@ CREATE USER [REPLACE_WITH_APP_SERVICE_NAME] FROM EXTERNAL PROVIDER;
 
 | Symptom | Check |
 |---|---|
-| Browser asks repeatedly for credentials | Use APP_USERNAME and APP_PASSWORD and retry in a private window. Azure SQL credentials are separate. |
+| Email verification code does not arrive | Verify the SMTP settings and request a fresh code from the sign-in screen. |
 | Workspace unavailable | Verify target database, schema, table grant, connection string, ODBC driver, and SQL firewall. Check the host's outbound path and SQL principal. |
 | Azure SQL managed identity fails | Confirm App Service identity is enabled, the database user was created in the target database by an Entra administrator, and the name matches the identity. |
 | Container startup or image-pull failure | Inspect Deployment Center and Log stream. Verify the ACR pull role, exact repository/tag, and classic or sidecar port configuration. |

@@ -34,7 +34,7 @@ async function api(path, body) {
 
 function show(tab) {
     for (const section of document.querySelectorAll("main > section")) section.hidden = section.id !== tab;
-    for (const button of document.querySelectorAll("nav button")) {
+    for (const button of document.querySelectorAll("nav button[data-tab]")) {
         if (button.dataset.tab === tab) button.setAttribute("aria-current", "page");
         else button.removeAttribute("aria-current");
     }
@@ -123,6 +123,7 @@ function fields(form, data) {
 
 async function refresh() {
     workspace = await api("workspace");
+    el("admin-nav").hidden = !workspace.user?.admin;
     const state = workspace.state;
     el("mode").textContent = workspace.mode === "demo" ? "Demo · Sample data" : "Connected · Daily closes";
     list("watchlist", (state.watchlist || []).map(symbol => {
@@ -617,13 +618,79 @@ bind("ask-form", async data => {
         ...references.map(source => { const line = node("p"); line.append(linkFor(source)); return line; }));
 });
 
-for (const button of document.querySelectorAll("nav button")) {
+function securityTable(labels, rows) {
+    const wrapper = node("div", null, "table-wrap");
+    const table = node("table", null, "report-table");
+    const heading = table.createTHead().insertRow();
+    for (const label of labels) {
+        const th = node("th", label);
+        th.scope = "col";
+        heading.append(th);
+    }
+    const body = table.createTBody();
+    for (const values of rows) {
+        const row = body.insertRow();
+        for (const value of values) {
+            const cell = row.insertCell();
+            if (value instanceof Node) cell.append(value);
+            else cell.textContent = value;
+        }
+    }
+    wrapper.append(table);
+    return wrapper;
+}
+
+async function showUserPortfolio(user) {
+    const result = await api("admin/users/" + user.id + "/portfolio");
+    el("admin-portfolio").hidden = false;
+    el("admin-portfolio-title").textContent = user.username + " · Portfolio";
+    el("admin-portfolio-rows").replaceChildren(
+        node("p", "Recorded cash · " + money(result.cash), "meta"),
+        result.rows.length ? securityTable(["Ticker", "Shares", "Average cost", "Value", "Unrealized P/L"],
+            result.rows.map(item => [item.symbol, item.shares, money(item.cost), money(item.value), money(item.pnl)]))
+            : node("p", "No holdings recorded.", "meta"),
+    );
+    el("admin-portfolio-title").focus();
+}
+
+async function loadUsers() {
+    const users = await api("admin/users");
+    el("admin-users").replaceChildren(securityTable(["User", "Email", "Role", "Status", "Sessions", "Actions"],
+        users.map(user => {
+            const buttons = node("div", null, "holding-actions");
+            buttons.append(action("View portfolio", () => showUserPortfolio(user)));
+            if (user.id !== workspace.user.id) {
+                const change = body => async () => {
+                    await api("admin/users/" + user.id + "/security", body);
+                    await loadUsers();
+                };
+                buttons.append(action(user.enabled ? "Disable" : "Enable", change({enabled: !user.enabled})),
+                    action("Revoke sessions", change({revoke_sessions: true})));
+            }
+            return [user.username, user.email, user.admin ? "Admin" : "User",
+                user.enabled ? (user.verified ? "Verified" : "Email pending") : "Disabled", user.sessions, buttons];
+        })));
+}
+
+el("sign-out").addEventListener("click", async () => {
+    try {
+        await api("auth/logout", {});
+        window.location.replace("/login");
+    } catch (error) {
+        notice(error.message, true);
+    }
+});
+
+for (const button of document.querySelectorAll("nav button[data-tab]")) {
     button.addEventListener("click", async () => {
         show(button.dataset.tab);
         notice("");
         if (button.dataset.tab === "today") void refreshNews();
         if (button.dataset.tab === "news-reviews") void loadReviews(reviewPage);
-        try { await refresh(); } catch (error) { notice(error.message, true); }
+        try {
+            await refresh();
+            if (button.dataset.tab === "security") await loadUsers();
+        } catch (error) { notice(error.message, true); }
     });
 }
 show("today");

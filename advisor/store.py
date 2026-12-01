@@ -1,6 +1,7 @@
 import json
 import os
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, timezone
 
 
@@ -10,6 +11,29 @@ class StoreError(Exception):
 
 class Conflict(Exception):
     pass
+
+
+_owner = ContextVar("portfolio_owner")
+
+
+def owner_id():
+    return _owner.get()
+
+
+@contextmanager
+def for_user(user_id):
+    token = _owner.set(user_id)
+    try:
+        yield
+    finally:
+        _owner.reset(token)
+
+
+def active_users():
+    with closing(connection()) as conn:
+        return [row[0] for row in conn.execute(
+            "SELECT UserId FROM dbo.AdvisorUser WHERE IsEnabled=1 AND VerifiedAt IS NOT NULL AND MustChangePassword=0"
+        )]
 
 
 def connection():
@@ -100,13 +124,15 @@ def _state_records(state):
     return records
 
 
-def _read_records(cursor):
+def _read_records(cursor, user_id=None):
     records = {}
     for table, key_width, field_names in TABLES:
         columns = ", ".join(f"[{name}]" for name in field_names.split())
+        query = f"SELECT {columns} FROM dbo.{table}" if user_id is None else f"SELECT {columns} FROM dbo.User{table} WHERE UserId = ?"
+        params = () if user_id is None else (user_id,)
         records[table] = {
             tuple(row[:key_width]): tuple(row)
-            for row in cursor.execute(f"SELECT {columns} FROM dbo.{table}")
+            for row in cursor.execute(query, *params)
         }
     return records
 
@@ -135,25 +161,34 @@ def _to_state(records):
     }
 
 
-def _save_records(cursor, before, after):
+def _save_records(cursor, before, after, user_id=None):
     # Remove child rows before parent rows to respect the monitor foreign key.
     for table, key_width, field_names in reversed(TABLES):
         fields = field_names.split()
         where = " AND ".join(f"[{field}] = ?" for field in fields[:key_width])
+        target = table if user_id is None else f"User{table}"
+        scope = "" if user_id is None else " AND UserId = ?"
+        owner = () if user_id is None else (user_id,)
         for key in before[table].keys() - after[table].keys():
-            cursor.execute(f"DELETE FROM dbo.{table} WHERE {where}", *key)
+            cursor.execute(f"DELETE FROM dbo.{target} WHERE {where}{scope}", *key, *owner)
     for table, key_width, field_names in TABLES:
         fields = field_names.split()
         columns = ", ".join(f"[{field}]" for field in fields)
         placeholders = ", ".join("?" for _ in fields)
         where = " AND ".join(f"[{field}] = ?" for field in fields[:key_width])
         assignments = ", ".join(f"[{field}] = ?" for field in fields[key_width:])
+        target = table if user_id is None else f"User{table}"
+        scope = "" if user_id is None else " AND UserId = ?"
+        owner = () if user_id is None else (user_id,)
+        if owner:
+            columns += ", UserId"
+            placeholders += ", ?"
         for key, row in after[table].items():
             previous = before[table].get(key)
             if previous is None:
-                cursor.execute(f"INSERT dbo.{table} ({columns}) VALUES ({placeholders})", *row)
+                cursor.execute(f"INSERT dbo.{target} ({columns}) VALUES ({placeholders})", *row, *owner)
             elif row != previous:
-                cursor.execute(f"UPDATE dbo.{table} SET {assignments} WHERE {where}", *row[key_width:], *key)
+                cursor.execute(f"UPDATE dbo.{target} SET {assignments} WHERE {where}{scope}", *row[key_width:], *key, *owner)
 
 
 def read():
@@ -161,10 +196,11 @@ def read():
         with closing(connection()) as conn:
             conn.timeout = 10
             cursor = conn.cursor()
-            row = cursor.execute("SELECT Revision FROM dbo.AdvisorStateVersion WITH (HOLDLOCK) WHERE Id = 1").fetchone()
+            user_id = owner_id()
+            row = cursor.execute("SELECT Revision FROM dbo.UserStateVersion WITH (HOLDLOCK) WHERE UserId = ?", user_id).fetchone()
             if row is None:
                 raise StoreError("Run the storage migration before starting the app.")
-            state = _to_state(_read_records(cursor))
+            state = _to_state(_read_records(cursor, user_id))
             conn.commit()
             return state, row[0]
     except Exception as exc:
@@ -175,13 +211,14 @@ def write(state, revision):
     try:
         with closing(connection()) as conn:
             conn.timeout = 10
+            user_id = owner_id()
             cursor = conn.execute(
-                "UPDATE dbo.AdvisorStateVersion SET Revision = Revision + 1 WHERE Id = 1 AND Revision = ?",
-                revision,
+                "UPDATE dbo.UserStateVersion SET Revision = Revision + 1 WHERE UserId = ? AND Revision = ?",
+                user_id, revision,
             )
             if cursor.rowcount != 1:
                 raise Conflict("Workspace changed. Reload and try again.")
-            _save_records(cursor, _read_records(cursor), _state_records(state))
+            _save_records(cursor, _read_records(cursor, user_id), _state_records(state), user_id)
             conn.commit()
     except Conflict:
         raise

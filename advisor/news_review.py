@@ -294,6 +294,7 @@ def _evaluate(scheduled, market_mode, interval, model):
 
 
 def run_review(scheduled, market_mode, interval, trigger="scheduled"):
+    user_id = store.owner_id()
     model = os.getenv("NEWS_REVIEW_MODEL") or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
     slot = scheduled.astimezone(timezone.utc).replace(tzinfo=None)
     if trigger == "manual" and slot.second == 0:
@@ -305,25 +306,25 @@ def run_review(scheduled, market_mode, interval, trigger="scheduled"):
             "SET NOCOUNT ON; DECLARE @result int; "
             "EXEC @result = sp_getapplock @Resource=?, @LockMode='Exclusive', "
             "@LockOwner='Session', @LockTimeout=0; SELECT @result;",
-            "FinancialAdvisor.NewsReview",
+            f"FinancialAdvisor.NewsReview:{user_id}",
         ).fetchval()
         if lock < 0:
             if lock == -1:
                 return False
             raise store.StoreError("Could not acquire the news review lock.")
-        if cursor.execute("SELECT 1 FROM dbo.NewsReviewRun WHERE ScheduledAtUtc = ?", slot).fetchone():
+        if cursor.execute("SELECT 1 FROM dbo.UserNewsReviewRun WHERE UserId = ? AND ScheduledAtUtc = ?", user_id, slot).fetchone():
             return False
         conn.commit()
         status, description, summary, raw, rows = _evaluate(scheduled, market_mode, interval, model)
         cursor.execute(
-            "INSERT dbo.NewsReviewRun (ScheduledAtUtc, Model, Status, Description, PortfolioSummary, ModelResponse, TriggerType) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)", slot, model, status, description, json.dumps(summary), raw, trigger,
+            "INSERT dbo.UserNewsReviewRun (UserId, ScheduledAtUtc, Model, Status, Description, PortfolioSummary, ModelResponse, TriggerType) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", user_id, slot, model, status, description, json.dumps(summary), raw, trigger,
         )
         for item, result in rows:
             cursor.execute(
-                "INSERT dbo.NewsReviewDecision (ScheduledAtUtc, Symbol, OnWatchlist, HeldShares, Price, PriceDate, "
-                "Status, Decision, SuggestedShares, Description, Evidence) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                slot, item["symbol"], item["on_watchlist"], item["held_shares"], item["price"], item["price_date"],
+                "INSERT dbo.UserNewsReviewDecision (UserId, ScheduledAtUtc, Symbol, OnWatchlist, HeldShares, Price, PriceDate, "
+                "Status, Decision, SuggestedShares, Description, Evidence) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                user_id, slot, item["symbol"], item["on_watchlist"], item["held_shares"], item["price"], item["price_date"],
                 result["status"], result["decision"], result["shares"], result["description"],
                 json.dumps({**{key: value for key, value in item.items()
                                if key not in {"symbol", "on_watchlist", "held_shares", "price", "price_date", "bars"}},
@@ -334,9 +335,11 @@ def run_review(scheduled, market_mode, interval, trigger="scheduled"):
 
 
 def review_history(symbol, start, end, page):
-    conditions, params = [], []
+    user_id = store.owner_id()
+    conditions, params = ["r.UserId = ?"], [user_id]
     if symbol:
-        conditions.append("EXISTS (SELECT 1 FROM dbo.NewsReviewDecision d WHERE d.ScheduledAtUtc = r.ScheduledAtUtc AND d.Symbol = ?)")
+        conditions.append("EXISTS (SELECT 1 FROM dbo.UserNewsReviewDecision d WHERE d.UserId = r.UserId "
+                          "AND d.ScheduledAtUtc = r.ScheduledAtUtc AND d.Symbol = ?)")
         params.append(symbol)
     for bound, comparison in ((start, ">="), (end, "<")):
         if bound:
@@ -352,7 +355,7 @@ def review_history(symbol, start, end, page):
             cursor = conn.cursor()
             runs = cursor.execute(
                 "SELECT r.ScheduledAtUtc, r.CompletedAtUtc, r.Model, r.Status, r.Description, r.PortfolioSummary, r.TriggerType "
-                "FROM dbo.NewsReviewRun r" + where +
+                "FROM dbo.UserNewsReviewRun r" + where +
                 " ORDER BY r.ScheduledAtUtc DESC OFFSET ? ROWS FETCH NEXT 26 ROWS ONLY",
                 *params, (page - 1) * 25,
             ).fetchall()
@@ -361,10 +364,10 @@ def review_history(symbol, start, end, page):
                 placeholders = ", ".join("?" for _ in decisions_by_run)
                 query = (
                     "SELECT ScheduledAtUtc, Symbol, HeldShares, Price, PriceDate, Status, Decision, SuggestedShares, "
-                    "Description, Evidence FROM dbo.NewsReviewDecision "
-                    f"WHERE ScheduledAtUtc IN ({placeholders})"
+                    "Description, Evidence FROM dbo.UserNewsReviewDecision "
+                    f"WHERE UserId = ? AND ScheduledAtUtc IN ({placeholders})"
                 )
-                args = tuple(decisions_by_run)
+                args = (user_id, *decisions_by_run)
                 if symbol:
                     query += " AND Symbol = ?"
                     args += (symbol,)
@@ -394,7 +397,12 @@ async def monitor_reviews(market_mode, interval):
         timestamp = datetime.now(timezone.utc).timestamp()
         slot = int(timestamp) // step * step
         try:
-            await asyncio.to_thread(run_review, datetime.fromtimestamp(slot, timezone.utc), market_mode, interval)
+            for user_id in await asyncio.to_thread(store.active_users):
+                with store.for_user(user_id):
+                    try:
+                        await asyncio.to_thread(run_review, datetime.fromtimestamp(slot, timezone.utc), market_mode, interval)
+                    except Exception as exc:
+                        logger.warning("A workspace review could not be saved (%s).", type(exc).__name__)
         except Exception as exc:
             logger.warning("News review could not be saved (%s). Check SQL schema and configuration.", type(exc).__name__)
         delay = slot + step - datetime.now(timezone.utc).timestamp()

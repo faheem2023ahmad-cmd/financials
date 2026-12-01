@@ -7,7 +7,7 @@ from unittest.mock import patch
 import httpx
 from fastapi.testclient import TestClient
 
-from advisor import market_sources, store
+from advisor import accounts, market_sources, store
 from advisor.analysis import analyze, plan_check, valuation
 from advisor.main import app
 
@@ -16,12 +16,16 @@ class WorkflowTest(unittest.TestCase):
     def setUp(self):
         self.state, self.revision = {}, 0
         self.addCleanup(patch.stopall)
-        patch.dict(os.environ, {"MARKET_MODE": "demo", "APP_USERNAME": "advisor", "APP_PASSWORD": "test-password"}).start()
+        patch.dict(os.environ, {"MARKET_MODE": "demo"}).start()
         patch.object(store, "read", side_effect=lambda: (copy.deepcopy(self.state), self.revision)).start()
         patch.object(store, "write", side_effect=self.save).start()
         self.client = TestClient(app)
         self.addCleanup(self.client.close)
-        self.auth = ("advisor", "test-password")
+        patch.object(accounts, "session_user", side_effect=lambda token: (
+            {"id": 2, "username": "advisor", "admin": False, "must_change_password": False}
+            if token == "test-session" else None
+        )).start()
+        self.auth = {"Cookie": accounts.COOKIE + "=test-session"}
 
     def save(self, state, revision):
         if revision != self.revision:
@@ -29,13 +33,14 @@ class WorkflowTest(unittest.TestCase):
         self.state, self.revision = copy.deepcopy(state), revision + 1
 
     def post(self, route, data, status=200):
-        response = self.client.post("/api/" + route, json=data, auth=self.auth)
+        response = self.client.post("/api/" + route, json=data, headers=self.auth)
         self.assertEqual(response.status_code, status, response.text)
         return response.json()
 
     def test_auth_and_validation(self):
-        self.assertEqual(self.client.get("/").status_code, 401)
-        self.assertEqual(self.client.get("/", auth=self.auth).status_code, 200)
+        self.assertEqual(self.client.get("/", follow_redirects=False).status_code, 303)
+        self.assertEqual(self.client.get("/api/admin/users", headers=self.auth).status_code, 403)
+        self.assertEqual(self.client.get("/", headers=self.auth).status_code, 200)
         self.assertEqual(self.client.get("/healthz").status_code, 200)
         self.post("holdings", {"symbol": "MU", "shares": -1, "cost": 100}, 422)
 
@@ -56,7 +61,7 @@ class WorkflowTest(unittest.TestCase):
             patch.object(market_sources, "_alpaca_headers", return_value={}),
             patch.object(market_sources, "_latest_trades", side_effect=lambda symbols, feed, headers: batches.get(feed, {})) as trades,
         ):
-            response = self.client.get("/api/portfolio", auth=self.auth)
+            response = self.client.get("/api/portfolio", headers=self.auth)
         self.assertEqual(response.status_code, 200)
         self.assertTrue(all(call.args[0] == ("MU", "NVDA", "MSFT") for call in trades.call_args_list))
         rows = {row["symbol"]: row for row in response.json()["rows"]}
@@ -81,7 +86,7 @@ class WorkflowTest(unittest.TestCase):
         from datetime import datetime
 
         with patch("advisor.main.review_history", return_value={"runs": [], "has_next": False}) as history:
-            response = self.client.get("/api/news-reviews", auth=self.auth, params={
+            response = self.client.get("/api/news-reviews", headers=self.auth, params={
                 "symbol": "mu", "start": "2026-11-23T09:00", "end": "2026-11-23T16:00", "page": 2,
             })
         self.assertEqual(response.status_code, 200)
@@ -99,14 +104,14 @@ class WorkflowTest(unittest.TestCase):
         self.post("watchlist", {"symbol": "mu"})
         self.post("plans", {"symbol": "MU", "horizon": "trade", "thesis": "Sample case",
                             "entry": 120, "earnings_after": "2025-02-07"})
-        result = self.client.get("/api/analysis/MU", auth=self.auth).json()
+        result = self.client.get("/api/analysis/MU", headers=self.auth).json()
         self.assertEqual([check["status"] for check in result["checks"]], ["Met", "Pending"])
         decision = {"symbol": "MU", "horizon": "trade", "reason": "Simulated fill", "shares": 2, "fill": 90}
         self.post("journal", {**decision, "action": "paper_sell"}, 400)
         self.post("journal", {**decision, "action": "paper_buy"})
         self.post("journal", {**decision, "action": "paper_sell"})
         self.post("journal", {**decision, "action": "wait", "shares": None, "fill": None})
-        result = self.client.get("/api/portfolio", auth=self.auth).json()
+        result = self.client.get("/api/portfolio", headers=self.auth).json()
         self.assertEqual(result["cash"], 75)
         self.assertEqual([row["shares"] for row in result["rows"]], [3, 3])
         self.assertEqual(self.state["paper"]["MU"], 0)
@@ -200,7 +205,7 @@ class WorkflowTest(unittest.TestCase):
             patch.object(market_sources.httpx, "get", return_value=provider_response) as request,
         ):
             self.assertEqual(self.client.get("/api/news").status_code, 401)
-            response = self.client.get("/api/news", auth=self.auth)
+            response = self.client.get("/api/news", headers=self.auth)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(request.call_count, 2)
         self.assertNotIn("symbols", request.call_args_list[0].kwargs["params"])

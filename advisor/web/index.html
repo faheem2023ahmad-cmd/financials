@@ -13,6 +13,8 @@
 <button data-tab="today">Today</button><button data-tab="analyze">Analyze</button><button data-tab="portfolio">My Portfolio</button>
 <button data-tab="plans">My Plans</button><button data-tab="journal">Journal &amp; Practice</button><button data-tab="reviews">Reviews</button>
 <button data-tab="news-reviews">News Reviews</button>
+<button data-tab="security" id="admin-nav" hidden>Users &amp; Security</button>
+<button id="sign-out" type="button">Sign out</button>
 </nav>
 <main>
 <p id="message" role="status" aria-live="polite"></p>
@@ -112,6 +114,11 @@
       </table>
     </div>
   </article>
+</section>
+<section id="security" hidden>
+  <h1>Users &amp; Security</h1>
+  <article><h2>Accounts</h2><div id="admin-users"></div></article>
+  <article id="admin-portfolio" hidden><h2 id="admin-portfolio-title" tabindex="-1">Portfolio</h2><div id="admin-portfolio-rows"></div></article>
 </section>
 </main>
 </body>
