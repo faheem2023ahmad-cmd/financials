@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 from contextlib import asynccontextmanager, closing, suppress
@@ -14,8 +15,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import accounts, store
+from . import accounts, intelligence, store
 from .analysis import analyze, explain, plan_check, prices, ticker, valuation
+from .history import request_counts
 from .market_sources import alpaca_news, portfolio_trades
 from .news_review import monitor_reviews, review_history, run_review
 
@@ -112,6 +114,8 @@ async def lifespan(app):
     tasks = [asyncio.create_task(monitor())] if market_mode == "connected" else []
     if review_enabled:
         tasks.append(asyncio.create_task(monitor_reviews(market_mode, interval)))
+    if market_mode == "connected" and intelligence.enabled() and os.getenv("HISTORY_INGEST_ENABLED", "").lower() == "true":
+        tasks.append(asyncio.create_task(intelligence.monitor_history()))
     try:
         yield
     finally:
@@ -214,18 +218,57 @@ def news_reviews(symbol: str = "", start: datetime | None = None, end: datetime 
 
 
 @app.post("/api/news-reviews/run", dependencies=[Depends(require_user)])
-def start_news_review():
-    interval = int(os.getenv("NEWS_REVIEW_INTERVAL_MINUTES", "60"))
-    if interval < 1:
-        raise ValueError("NEWS_REVIEW_INTERVAL_MINUTES must be positive.")
+def start_news_review(strategy: str | None = None):
+    requested = strategy
+    strategy = strategy or os.getenv("NEWS_REVIEW_STRATEGY") or None
+    if strategy is not None and strategy not in intelligence.HORIZONS:
+        raise ValueError("Choose short, medium or long.")
+    if requested and (mode() != "connected" or not intelligence.enabled()):
+        raise HTTPException(409, "Hybrid strategies require connected mode and market intelligence.")
     try:
-        saved = run_review(datetime.now(timezone.utc).replace(microsecond=0), mode(), interval, trigger="manual")
+        saved = run_review(datetime.now(timezone.utc).replace(microsecond=0), mode(), trigger="manual", strategy=strategy)
     except Exception as exc:
         logging.getLogger(__name__).warning("Manual news review could not be saved (%s).", type(exc).__name__)
         raise store.StoreError("The review could not be saved. Check the database and app logs.") from None
     if not saved:
         raise HTTPException(409, "A review is already running or was just started. Try again shortly.")
     return {"saved": True}
+
+
+@app.get("/api/intelligence/{symbol}", dependencies=[Depends(require_user)])
+def intelligence_route(symbol: str, timeframe: str = "1Day", strategy: str = "short"):
+    if timeframe not in {"1Day", "1Hour", "15Min", "1Min"} or strategy not in intelligence.HORIZONS:
+        raise ValueError("Choose a supported interval and strategy.")
+    if mode() != "connected" or not intelligence.enabled():
+        return {"enabled": False}
+    return {"enabled": True, **intelligence.profile(ticker(symbol), timeframe, strategy)}
+
+
+@app.get("/api/backtests", dependencies=[Depends(require_user)])
+def backtest_history():
+    if not intelligence.enabled():
+        return {"enabled": False, "results": []}
+    gaps = []
+
+    def load():
+        with closing(store.connection()) as conn:
+            return [{"id": row[0], "created": row[1].replace(tzinfo=timezone.utc), "configuration": json.loads(row[2]),
+                     "metrics": json.loads(row[3])}
+                    for row in conn.execute("SELECT TOP (25) Id,CreatedAtUtc,Configuration,Metrics FROM dbo.BacktestResult "
+                                            "WHERE UserId=? ORDER BY CreatedAtUtc DESC,Id DESC", store.owner_id())]
+
+    return {"enabled": True, "results": intelligence._section("Saved backtests", load, gaps, []), "gaps": gaps}
+
+
+@app.get("/api/admin/intelligence-health", dependencies=[Depends(require_admin)])
+def intelligence_health():
+    return {
+        "enabled": intelligence.enabled(), "modules": sorted(intelligence.enabled_modules()),
+        "configured": {name: bool(os.getenv(setting)) for name, setting in (
+            ("alpaca", "ALPACA_API_KEY"), ("sec", "SEC_USER_AGENT"), ("fred", "FRED_API_KEY"),
+            ("alpha_vantage", "ALPHA_VANTAGE_API_KEY"), ("finnhub", "FINNHUB_API_KEY"), ("options", "ALPACA_OPTIONS_FEED"),
+        )}, "http_attempts_since_startup": request_counts(),
+    }
 
 
 @app.get("/api/analysis/{symbol}", dependencies=[Depends(require_user)])
@@ -274,6 +317,9 @@ def analyst(body: AnalystQuery):
     if position:
         mark = None if result["stale"] else result["price"]
         position = {**position, **valuation(position["shares"], position["cost"], mark)}
+    supporting_research = intelligence._section("Authorized research", lambda: intelligence.excerpts(symbol, body.question),
+                                                result["gaps"], [])
+    result["evidence"] = [*result["evidence"], *supporting_research]
     answer = explain(body.question, result, plan, position)
     return {**answer, "evidence": result["evidence"], "as_of": result["as_of"]}
 

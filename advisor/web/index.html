@@ -43,7 +43,20 @@
 <article><h2 id="symbol-title"></h2><p id="quote"></p><canvas id="chart" width="880" height="250" aria-label="Daily closing prices" role="img"></canvas></article>
 <div class="grid"><article><h2>Your plan check</h2><div id="checks"></div></article><article><h2>Ask the Analyst</h2>
 <form id="ask-form"><label>Question<textarea name="question" rows="3" required maxlength="1200" placeholder="What matters for my plan before earnings?"></textarea></label><button id="ask-button">Ask</button></form><div id="answer" aria-live="polite"></div></article></div>
-<article><h2>Evidence</h2><div id="evidence"></div></article></div></section>
+<article><h2>Evidence</h2><div id="evidence"></div></article>
+<article><h2>Market intelligence</h2>
+<form id="intelligence-form">
+<label>Interval<select name="timeframe"><option>1Day</option><option>1Hour</option><option>15Min</option><option>1Min</option></select></label>
+<label>Strategy<select name="strategy"><option value="short">Short term (1–3 months)</option><option value="medium">Medium term</option><option value="long">Long term</option></select></label>
+<button>Load intelligence</button></form>
+<p id="intelligence-status" class="meta" role="status"></p>
+<div id="intelligence-chart-area" hidden>
+<label>Inspect bar<input id="intelligence-bar" type="range" min="0" value="0"></label>
+<p id="intelligence-bar-values" class="meta" aria-live="polite"></p>
+<canvas id="intelligence-chart" width="880" height="250" aria-label="Price, moving averages and volume" role="img"></canvas>
+</div>
+<div id="intelligence-result"></div>
+</article></div></section>
 <section id="portfolio" hidden><h1>My Portfolio</h1>
 <article aria-labelledby="portfolio-summary-title">
   <div class="report-heading portfolio-heading"><h2 id="portfolio-summary-title">Portfolio value</h2>
@@ -74,11 +87,14 @@
 <label>Paper shares<input name="shares" type="number" min="0" step="any"></label><label>Assumed fill price<input name="fill" type="number" min="0" step="any"></label><button>Record</button>
 </form></article><article><h2>Paper positions</h2><div id="paper"></div></article><article><h2>Decision history</h2><div id="decisions"></div></article></section>
 <section id="reviews" hidden><h1>Reviews</h1><div class="grid"><article><h2>Trading · Last 7 days</h2><div id="weekly"></div></article>
-<article><h2>Investing · Monthly review</h2><div id="monthly"></div></article></div></section>
+<article><h2>Investing · Monthly review</h2><div id="monthly"></div></article></div>
+<article><h2>Historical replay results</h2><button id="load-backtests" type="button">Load saved results</button>
+<div id="backtest-results" role="status"></div></article></section>
 <section id="news-reviews" hidden>
   <div class="report-heading">
     <div><h1>News Reviews</h1><p>Review scheduled and on-demand stock decisions.</p></div>
-    <button id="run-news-review" type="button">Run analysis now</button>
+    <div><label>Strategy<select id="review-strategy"><option value="">Configured default</option><option value="short">Short term</option><option value="medium">Medium term</option><option value="long">Long term</option></select></label>
+    <button id="run-news-review" type="button">Run analysis now</button></div>
   </div>
   <p id="review-feedback" role="status" class="meta"></p>
   <form id="review-filters" class="card report-filters">
@@ -118,6 +134,8 @@
 <section id="security" hidden>
   <h1>Users &amp; Security</h1>
   <article><h2>Accounts</h2><div id="admin-users"></div></article>
+  <article><h2>Market data providers</h2><button id="provider-health" type="button">Check provider settings</button>
+    <div id="provider-health-results" role="status"></div></article>
   <article id="admin-portfolio" hidden><h2 id="admin-portfolio-title" tabindex="-1">Portfolio</h2><div id="admin-portfolio-rows"></div></article>
 </section>
 </main>

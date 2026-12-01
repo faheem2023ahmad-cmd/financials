@@ -203,6 +203,9 @@ async function openAnalysis(symbol, horizon = "trade") {
     fields(el("analyze-form"), {symbol, horizon});
     el("analysis-result").hidden = true;
     currentAnalysis = null;
+    el("intelligence-status").textContent = "";
+    el("intelligence-chart-area").hidden = true;
+    el("intelligence-result").replaceChildren();
     const result = await api("analysis/" + encodeURIComponent(symbol) + "?horizon=" + encodeURIComponent(horizon));
     currentAnalysis = result;
     el("analysis-result").hidden = false;
@@ -235,6 +238,178 @@ async function openAnalysis(symbol, horizon = "trade") {
     el("ask-button").disabled = !workspace.analyst;
     el("answer").textContent = workspace.analyst ? "" : "Configure OPENAI_API_KEY to enable questions.";
 }
+
+function intelligenceChart(bars) {
+    const scale = el("intelligence-bar");
+    const canvas = el("intelligence-chart");
+    const ctx = canvas.getContext("2d");
+    const view = bars.slice(-240);
+    el("intelligence-chart-area").hidden = !view.length;
+    if (!view.length) return;
+    const width = canvas.width - 56;
+    const low = Math.min(...view.map(bar => bar.low));
+    const high = Math.max(...view.map(bar => bar.high));
+    const maximumVolume = Math.max(...view.map(bar => bar.volume), 1);
+    const x = index => 28 + index * width / Math.max(1, view.length - 1);
+    const y = price => 15 + (high - price) * 150 / (high - low || 1);
+    const draw = () => {
+        const selected = Number(scale.value);
+        const point = view[selected];
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#7893ad";
+        for (const [i, bar] of view.entries()) {
+            const height = 60 * bar.volume / maximumVolume;
+            ctx.fillRect(x(i), 235 - height, Math.max(1, width / view.length - 1), height);
+        }
+        for (const [period, color] of [[1, "#3e8bc1"], [20, "#138a64"], [50, "#a24c21"]]) {
+            ctx.strokeStyle = color;
+            ctx.lineWidth = period === 1 ? 2 : 1;
+            ctx.beginPath();
+            let started = false;
+            for (let i = 0; i < view.length; i++) {
+                const end = bars.length - view.length + i + 1;
+                if (end < period) continue;
+                const average = bars.slice(end - period, end).reduce((sum, bar) => sum + bar.close, 0) / period;
+                if (started) ctx.lineTo(x(i), y(average));
+                else ctx.moveTo(x(i), y(average));
+                started = true;
+            }
+            ctx.stroke();
+        }
+        ctx.strokeStyle = "#526475";
+        ctx.beginPath();
+        ctx.moveTo(x(selected), 8);
+        ctx.lineTo(x(selected), 235);
+        ctx.stroke();
+        el("intelligence-bar-values").textContent = point.at + " · Open " + money(point.open) + " · High " + money(point.high) +
+            " · Low " + money(point.low) + " · Close " + money(point.close) + " · Volume " + reportNumber.format(point.volume) +
+            " · Lines show close, SMA20 and SMA50";
+    };
+    scale.max = view.length - 1;
+    scale.value = view.length - 1;
+    scale.oninput = draw;
+    draw();
+}
+
+function intelligenceRows(title, rows) {
+    const details = node("details");
+    details.append(node("summary", title));
+    details.append(...rows);
+    return details;
+}
+
+el("load-backtests").addEventListener("click", async event => {
+    const target = el("backtest-results");
+    const button = event.currentTarget;
+    button.disabled = true;
+    target.textContent = "Loading saved replays…";
+    try {
+        const data = await api("backtests");
+        target.replaceChildren(...data.results.map(result => intelligenceRows(
+            new Date(result.created).toLocaleString() + " · " + result.configuration.policy,
+            Object.entries(result.metrics.holding_sessions || result.metrics).map(([days, metrics]) => row(days + " trading sessions",
+                metrics.scored_signals + " scored · Accuracy " +
+                (metrics.directional_accuracy == null ? "Unavailable" : percent(100 * metrics.directional_accuracy)) +
+                " · False signals " + metrics.false_signals + " · Mean net Buy return " +
+                (metrics.mean_buy_return == null ? "Unavailable" : percent(100 * metrics.mean_buy_return)))),
+        )));
+        if (!data.results.length) target.textContent = data.gaps?.join(" · ") ||
+            (data.enabled ? "No saved replays." : "Historical replay reporting is disabled.");
+    } catch (error) {
+        target.textContent = error.message;
+    } finally {
+        button.disabled = false;
+    }
+});
+
+el("provider-health").addEventListener("click", async event => {
+    const target = el("provider-health-results");
+    const button = event.currentTarget;
+    button.disabled = true;
+    target.textContent = "Loading provider configuration…";
+    try {
+        const data = await api("admin/intelligence-health");
+        target.replaceChildren(
+            row("Market intelligence", data.enabled ? data.modules.join(", ") || "Modules disabled" : "Disabled"),
+            ...Object.entries(data.configured).map(([provider, configured]) => row(provider.replaceAll("_", " "),
+                configured ? "Configured" : "Credentials or feed absent")),
+            ...data.http_attempts_since_startup.map(item => row(item.host + " · " + item.status,
+                item.count + " HTTP attempts since startup")),
+        );
+    } catch (error) {
+        target.textContent = error.message;
+    } finally {
+        button.disabled = false;
+    }
+});
+
+el("intelligence-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    if (!currentAnalysis) return;
+    const target = currentAnalysis;
+    const result = el("intelligence-result");
+    const status = el("intelligence-status");
+    const submit = event.currentTarget.querySelector("button");
+    submit.disabled = true;
+    status.textContent = "Loading market history and evidence…";
+    result.replaceChildren();
+    el("intelligence-chart-area").hidden = true;
+    const params = new URLSearchParams(new FormData(event.currentTarget));
+    try {
+        const data = await api("intelligence/" + encodeURIComponent(target.symbol) + "?" + params);
+        if (target !== currentAnalysis) return;
+        if (!data.enabled) {
+            status.textContent = "Market intelligence is disabled for this workspace mode.";
+            return;
+        }
+        status.textContent = [data.price_data.provider, data.price_data.feed, data.price_data.adjustment,
+            data.price_data.checked_through, data.indicator_version].filter(Boolean).join(" · ");
+        intelligenceChart(data.bars);
+        result.append(
+            intelligenceRows("Technical indicators", Object.entries(data.indicators).map(([label, value]) =>
+                row(label.replaceAll("_", " "), value == null ? "Unavailable" : typeof value === "object" ?
+                    Object.entries(value).map(([key, item]) => key + " " + (item == null ? "—" : typeof item === "number" ?
+                        reportNumber.format(item) : item)).join(" · ") : typeof value === "number" ? reportNumber.format(value) : String(value)))),
+            intelligenceRows("Financial trends and valuation", [
+                ...(data.fundamentals.quarters || []).map(item => row(item.end,
+                    "Revenue " + money(item.metrics.revenue) + " · EPS " + money(item.metrics.eps) +
+                    " · Free cash flow " + money(item.metrics.free_cash_flow))),
+                ...Object.entries(data.fundamentals.valuation || {}).map(([label, value]) =>
+                    row(label.replaceAll("_", " "), value == null ? "Unavailable" : reportNumber.format(value))),
+            ]),
+            intelligenceRows("Benchmarks and peers", Object.entries(data.comparisons).map(([symbol, value]) =>
+                row(symbol, Object.entries(value.relative).filter(([, item]) => item).map(([days, item]) =>
+                    days + " sessions " + reportNumber.format(item.relative_return_points) + " pp").join(" · ") || "Unavailable"))),
+            intelligenceRows("Upcoming earnings and economic releases", data.event_risks.map(event =>
+                row(event.date + " · " + event.title, event.source))),
+            intelligenceRows("Company news and provenance", data.news.map(event => {
+                const line = row(event.category + " · " + event.verification, event.source_credibility);
+                line.append(linkFor(event));
+                return line;
+            })),
+            intelligenceRows("Ownership disclosures", (data.ownership.filings || []).map(filing => {
+                const line = row(filing.form + " · " + (filing.filing_date || "Date unavailable"),
+                    (filing.report_date || "Reporting date unavailable") + " · " + filing.transactions.length + " parsed transactions");
+                line.append(linkFor({...filing, title: "SEC filing"}));
+                return line;
+            })),
+            intelligenceRows("Options evidence", (data.options.expirations || []).map(option =>
+                row(option.expiration + " · " + data.options.data_type,
+                    option.atm_straddle_mid_pct == null ? "Straddle pricing unavailable" :
+                        "At-the-money straddle " + percent(option.atm_straddle_mid_pct) + " of spot"))),
+            intelligenceRows("Industry coverage", data.industry_criteria.map(item => {
+                const line = row(item.criterion, item.note || "Coverage unavailable");
+                if (item.url) line.append(linkFor({...item, title: "Source"}));
+                return line;
+            })),
+            intelligenceRows("Data coverage", data.gaps.map(gap => row("Coverage gap", gap))),
+        );
+    } catch (error) {
+        if (target === currentAnalysis) status.textContent = error.message;
+    } finally {
+        submit.disabled = false;
+    }
+});
 
 let editingHolding = null;
 
@@ -448,6 +623,47 @@ function openReview(run) {
         const decision = node("td");
         decision.append(reviewPill(item.decision || item.status));
         const reason = node("td", item.description);
+        const assessment = item.evidence.assessment;
+        if (assessment) {
+            const confidence = assessment.confidence;
+            reason.append(node("p", assessment.comparison + " ? Evidence coverage " +
+                confidence.coverage_checks_passed + "/" + Object.keys(confidence.coverage_checks).length, "meta"));
+            if (assessment.recommendation_changed) {
+                reason.append(node("p", "Previous recommendation: " + assessment.previous_decision +
+                    " ? " + easternTime.format(new Date(assessment.previous_review_utc)), "meta"));
+            }
+            if (assessment.material_inputs.factors) {
+                const risk = assessment.material_inputs.risk;
+                reason.append(node("p", "Market outlook " + assessment.outlook + " · Score " +
+                    (assessment.score == null ? "Unavailable" : reportNumber.format(assessment.score)) +
+                    (assessment.previous_score == null ? "" : " · Previous " + reportNumber.format(assessment.previous_score)), "meta"));
+                reason.append(intelligenceRows("Factors and portfolio checks", [
+                    ...Object.entries(assessment.material_inputs.factors).map(([name, factor]) =>
+                        row(name, (factor.score == null ? "Unavailable" : reportNumber.format(factor.score)) + " · " + factor.basis)),
+                    ...risk.blocks.map(block => row("Buy constraint", block)),
+                    ...assessment.material_inputs.near_events.map(([day, title]) => row("Upcoming risk", day + " · " + title)),
+                    row("Position and sector weight",
+                        (risk.position_weight == null ? "Unavailable" : percent(100 * risk.position_weight)) + " · " +
+                        (risk.sector_weight == null ? "Unavailable" : percent(100 * risk.sector_weight))),
+                    row("Saved exit review level", money(risk.saved_exit_review_level)),
+                ]));
+            }
+            const changes = Object.entries(assessment.changed_inputs);
+            if (changes.length) {
+                const audit = node("details");
+                audit.append(node("summary", "Changed inputs"));
+                const list = node("ul");
+                for (const [field, values] of changes) {
+                    list.append(node("li", field.replaceAll("_", " ") + ": " + JSON.stringify(values.before) +
+                        " ? " + JSON.stringify(values.after)));
+                }
+                audit.append(list);
+                reason.append(audit);
+            }
+            if (["buy", "sell"].includes(item.decision) && !assessment.trade_eligible) {
+                reason.append(node("p", "Reference signal only. Trade or sizing checks did not pass.", "meta"));
+            }
+        }
         const sources = item.evidence.cited_sources || [];
         const stories = [...(item.evidence.news || []), ...(item.evidence.company_evidence || [])];
         if (stories.length) {
@@ -477,7 +693,7 @@ function openReview(run) {
             price.append(node("div", item.price_date + " · daily close" + (item.evidence.price_usable ? "" : " · stale"), "meta"));
         }
         line.append(node("th", item.symbol), decision, node("td", reportNumber.format(item.held_shares)),
-            node("td", item.suggested_shares == null ? "—" : reportNumber.format(item.suggested_shares)), price, reason);
+            node("td", item.suggested_shares == null || assessment?.trade_eligible === false ? "—" : reportNumber.format(item.suggested_shares)), price, reason);
         line.firstElementChild.scope = "row";
         return line;
     }));
@@ -536,7 +752,8 @@ el("run-news-review").addEventListener("click", async event => {
     button.disabled = true;
     feedback.textContent = "Collecting news and analyzing your stocks…";
     try {
-        await api("news-reviews/run", {});
+        const strategy = el("review-strategy").value;
+        await api("news-reviews/run" + (strategy ? "?strategy=" + encodeURIComponent(strategy) : ""), {});
         feedback.textContent = Object.keys(reviewFilters).length
             ? "Run saved. Clear filters if it is outside your current view."
             : "Run saved. Open its decisions in Run history.";
