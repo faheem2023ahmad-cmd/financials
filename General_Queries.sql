@@ -17,5 +17,6 @@ select * From dbo.FinancialAdvisorWorkspace
 
 select * from NewsReviewDecision
 select * from UserNewsReviewRun
+select * from NewsReviewRun
 
 select * from Advisoruser

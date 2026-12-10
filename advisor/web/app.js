@@ -125,10 +125,14 @@ async function refresh() {
     workspace = await api("workspace");
     el("admin-nav").hidden = !workspace.user?.admin;
     const state = workspace.state;
+    const existingTickers = new Set([...(state.watchlist || []), ...Object.keys(state.holdings || {})]);
+    for (const candidate of el("watch-suggestions").children) {
+        if (existingTickers.has(candidate.dataset.symbol)) candidate.remove();
+    }
     el("mode").textContent = workspace.mode === "demo" ? "Demo · Sample data" : "Connected · Daily closes";
     list("watchlist", (state.watchlist || []).map(symbol => {
         const item = row(symbol);
-        item.append(action("Analyze", () => openAnalysis(symbol)), action("Remove", async () => {
+        item.append(action("Details", () => openTickerDetails(symbol)), action("Analyze", () => openAnalysis(symbol)), action("Remove", async () => {
             await api("watchlist", {symbol, remove: true});
             await refresh();
         }));
@@ -601,7 +605,217 @@ function tradeCheckDetails(evidence) {
     return details;
 }
 
+let comparisonPage = 1;
+let comparisonRuns = [];
+let comparisonLoaded = false;
+
+
+function renderComparison(run) {
+    const output = el("comparison-results");
+    output.replaceChildren();
+    if (!run) {
+        output.textContent = "No comparisons saved.";
+        return;
+    }
+    if (!run.stocks.length) {
+        output.append(...run.opinions.map(opinion =>
+            row(opinion.label, opinion.message || "No tickers reviewed.")));
+        return;
+    }
+
+    const opinions = run.opinions.map(opinion => ({
+        ...opinion,
+        bySymbol: new Map((opinion.decisions || []).map(decision => [decision.symbol, decision])),
+    }));
+    const finalDecisions = new Map((run.final?.decisions || []).map(decision => [decision.symbol, decision]));
+    if (run.final && run.final.status !== "completed") {
+        output.append(row("Final conclusion", run.final.message || "The OpenAI synthesis was unavailable."));
+    }
+    for (const stock of run.stocks) {
+        const card = node("section", null, "comparison-stock");
+        const heading = node("div", null, "comparison-stock-heading");
+        const quote = node("div");
+        quote.append(node("h3", stock.symbol), node("p",
+            [money(stock.price), stock.price_date, stock.price != null && !stock.price_usable ? "Older trade" : null]
+                .filter(Boolean).join(" ? "), "meta"));
+        const actions = opinions.map(opinion => opinion.bySymbol.get(stock.symbol)?.decision).filter(Boolean);
+        heading.append(quote);
+        if (actions.length > 1) {
+            const agree = new Set(actions).size === 1;
+            heading.append(node("span", agree ? actions.length + " models agree" : "Models disagree",
+                "comparison-agreement " + (agree ? "comparison-agree" : "comparison-disagree")));
+        }
+        card.append(heading);
+
+        const final = finalDecisions.get(stock.symbol);
+        if (final) {
+            const conclusion = node("div", null, "comparison-opinion comparison-final");
+            conclusion.append(node("h4", "Final conclusion · OpenAI synthesis"), reviewPill(final.decision));
+            if (final.suggested_shares != null) {
+                conclusion.append(node("p", "Suggested shares · " + reportNumber.format(final.suggested_shares), "comparison-conclusion"),
+                    node("p", final.sizing_note, "meta"));
+            }
+            conclusion.append(node("p", final.reason, "comparison-conclusion"),
+                node("p", "Vote weights · " + Object.entries(run.final.weights).map(([provider, weight]) =>
+                    opinions.find(opinion => opinion.provider === provider).label + " " + weight + "%").join(" · "), "meta"));
+            card.append(conclusion);
+        }
+
+        const grid = node("div", null, "comparison-opinion-grid");
+        grid.dataset.count = opinions.length;
+        const citations = [];
+        for (const opinion of opinions) {
+            const cell = node("div", null, "comparison-opinion");
+            const title = node("h4", opinion.label);
+            title.title = opinion.model + (opinion.reused ? " ? Saved result reused" : "");
+            cell.append(title);
+            const decision = opinion.bySymbol.get(stock.symbol);
+            if (decision) {
+                cell.append(reviewPill(decision.decision), node("p", decision.reason, "comparison-conclusion"));
+                if (decision.suggested_shares != null) {
+                    cell.append(node("p", "Suggested shares · " + reportNumber.format(decision.suggested_shares), "meta"));
+                    cell.append(node("p", decision.sizing_note, "meta"));
+                }
+                citations.push({
+                    label: opinion.label,
+                    sources: stock.sources.filter(source => decision.source_ids.includes(source.id)),
+                });
+            } else {
+                cell.append(reviewPill("unavailable"), node("p", opinion.message || "No decision returned.", "comparison-conclusion"));
+            }
+            grid.append(cell);
+        }
+        if (final) citations.push({
+            label: "Final conclusion",
+            sources: stock.sources.filter(source => final.source_ids.includes(source.id)),
+        });
+        card.append(grid);
+
+        if (citations.length) {
+            const details = node("details", null, "comparison-evidence");
+            const uniqueSources = new Set(citations.flatMap(group => group.sources.map(source => source.id)));
+            const label = uniqueSources.size ? "Cited evidence (" + uniqueSources.size + ")" : "Cited evidence";
+            const summary = node("summary", label);
+            summary.setAttribute("aria-label", stock.symbol + " " + label);
+            details.append(summary);
+            const groups = node("div", null, "comparison-opinion-grid comparison-source-groups");
+            groups.dataset.count = citations.length;
+            for (const {label, sources} of citations) {
+                const group = node("div");
+                group.append(node("h4", label));
+                if (sources.length) {
+                    const links = node("ul");
+                    for (const source of sources) {
+                        const item = node("li");
+                        item.append(linkFor(source));
+                        links.append(item);
+                    }
+                    group.append(links);
+                } else {
+                    group.append(node("p", "No sources cited.", "meta"));
+                }
+                groups.append(group);
+            }
+            details.append(groups);
+            card.append(details);
+        }
+        output.append(card);
+    }
+}
+
+async function loadComparisons(page = comparisonPage, selectedId = null) {
+    const status = el("comparison-status");
+    const picker = el("comparison-run");
+    try {
+        const data = await api("model-comparisons?page=" + page);
+        const previous = new Set([...el("comparison-providers").querySelectorAll(":checked")].map(input => input.value));
+        el("comparison-providers").replaceChildren(...data.providers.map(provider => {
+            const label = node("label", null, "check");
+            const input = node("input");
+            input.type = "checkbox";
+            input.name = "providers";
+            input.value = provider.id;
+            input.disabled = !provider.configured;
+            input.checked = provider.configured && (!comparisonLoaded || previous.has(provider.id));
+            label.append(input, document.createTextNode(provider.label + " · " + provider.model +
+                (provider.gateway ? " · " + provider.gateway + " free" : "") +
+                (provider.configured ? "" : " · Key missing")));
+            return label;
+        }));
+        comparisonLoaded = true;
+        comparisonPage = page;
+        comparisonRuns = data.runs;
+        picker.replaceChildren(...data.runs.map(run => {
+            const option = node("option", easternTime.format(new Date(run.time)) + " · " + run.opinions.length + " selected");
+            option.value = run.id;
+            return option;
+        }));
+        picker.disabled = !data.runs.length;
+        if (selectedId && data.runs.some(run => run.id === selectedId)) picker.value = selectedId;
+        el("comparison-pages").hidden = page === 1 && !data.has_next;
+        el("comparison-prev").disabled = page === 1;
+        el("comparison-next").disabled = !data.has_next;
+        el("run-comparison").disabled = !data.providers.some(provider => provider.configured);
+        renderComparison(data.runs.find(run => run.id === picker.value));
+        return true;
+    } catch (error) {
+        status.textContent = error.message;
+        return false;
+    }
+}
+
+el("comparison-run").addEventListener("change", event =>
+    renderComparison(comparisonRuns.find(run => run.id === event.target.value)));
+el("comparison-prev").addEventListener("click", () => void loadComparisons(comparisonPage - 1));
+el("comparison-next").addEventListener("click", () => void loadComparisons(comparisonPage + 1));
+el("compare-models").addEventListener("submit", async event => {
+    event.preventDefault();
+    const status = el("comparison-status");
+    const providers = new FormData(event.currentTarget).getAll("providers");
+    if (!providers.length) {
+        status.textContent = "Select at least one configured model.";
+        return;
+    }
+    const button = el("run-comparison");
+    button.disabled = true;
+    status.textContent = providers.length === 4
+        ? "Running four models and preparing the OpenAI final conclusion…"
+        : "Collecting shared evidence and running the selected models…";
+    try {
+        const data = await api("model-comparisons/run", {providers});
+        if (await loadComparisons(1, data.id)) {
+            status.textContent = "Comparison saved.";
+            if (providers.includes("openai")) reviewPage = 1;
+        }
+    } catch (error) {
+        status.textContent = error.message;
+    } finally {
+        button.disabled = false;
+    }
+});
+
+function renderReviewChanges(run) {
+    const panel = el("review-changes");
+    panel.hidden = !run;
+    if (!run) return;
+    const changed = run.decisions.filter(item => item.decision_changed);
+    const time = easternTime.format(new Date(run.time));
+    const description = run.status !== "completed" ? "No completed decisions to compare."
+        : changed.length ? changed.length + (changed.length === 1 ? " ticker changed." : " tickers changed.")
+        : "No decision changes found for this run.";
+    el("review-changes-meta").textContent = time + " · " + description;
+    el("review-changes-list").replaceChildren(...changed.map(item => {
+        const entry = node("li");
+        entry.append(node("strong", item.symbol), document.createTextNode(" · "),
+            reviewPill(item.previous_decision), document.createTextNode(" → "), reviewPill(item.decision));
+        entry.append(node("p", item.evidence.decision_change?.reason ||
+            "This historical run did not record a verified reason for the change.", "meta"));
+        return entry;
+    }));
+}
+
 function openReview(run) {
+    renderReviewChanges(run);
     el("review-detail").hidden = false;
     el("review-detail-meta").textContent = easternTime.format(new Date(run.time)) + " · " +
         reviewLabel(run.trigger) + " · " + run.model + " · Saved " + easternTime.format(new Date(run.completed));
@@ -622,7 +836,19 @@ function openReview(run) {
         const line = node("tr");
         const decision = node("td");
         decision.append(reviewPill(item.decision || item.status));
+        if (item.decision_changed) {
+            line.classList.add("review-decision-changed");
+            decision.append(node("span", "Changed from " + reviewLabel(item.previous_decision), "review-change-label"));
+        }
         const reason = node("td", item.description);
+        const change = item.evidence.decision_change;
+        if (change?.accepted) {
+            reason.prepend(node("p", "Why the decision changed · " + change.reason, "review-change-label"));
+        } else if (change) {
+            reason.append(node("p", "Proposed " + reviewLabel(change.proposed) + " was rejected. " + change.reason, "meta"));
+        } else if (item.decision_changed) {
+            reason.append(node("p", "This historical run did not record a verified reason for the change.", "meta"));
+        }
         const assessment = item.evidence.assessment;
         if (assessment) {
             const confidence = assessment.confidence;
@@ -692,8 +918,11 @@ function openReview(run) {
         } else if (item.price_date) {
             price.append(node("div", item.price_date + " · daily close" + (item.evidence.price_usable ? "" : " · stale"), "meta"));
         }
+        const suggested = item.suggested_shares ?? (item.decision === "sell" ? item.held_shares : null);
+        if (item.evidence.sizing_note) reason.append(node("p", item.evidence.sizing_note, "meta"));
         line.append(node("th", item.symbol), decision, node("td", reportNumber.format(item.held_shares)),
-            node("td", item.suggested_shares == null || assessment?.trade_eligible === false ? "—" : reportNumber.format(item.suggested_shares)), price, reason);
+            node("td", suggested == null || (assessment?.trade_eligible === false && item.decision !== "sell")
+                ? "—" : reportNumber.format(suggested)), price, reason);
         line.firstElementChild.scope = "row";
         return line;
     }));
@@ -705,11 +934,12 @@ async function loadReviews(page = 1) {
     const params = new URLSearchParams({...reviewFilters, page});
     const status = el("review-history-status");
     status.textContent = "Loading run history…";
-    for (const id of ["review-history-table", "review-pagination", "review-detail"]) el(id).hidden = true;
+    for (const id of ["review-history-table", "review-pagination", "review-detail", "review-changes"]) el(id).hidden = true;
     try {
         const {runs, has_next} = await api("news-reviews?" + params);
         if (request !== reviewRequest) return;
         reviewPage = page;
+        renderReviewChanges(runs[0]);
         el("review-history-rows").replaceChildren(...runs.map(run => {
             const row = node("tr");
             const state = node("td");
@@ -752,8 +982,7 @@ el("run-news-review").addEventListener("click", async event => {
     button.disabled = true;
     feedback.textContent = "Collecting news and analyzing your stocks…";
     try {
-        const strategy = el("review-strategy").value;
-        await api("news-reviews/run" + (strategy ? "?strategy=" + encodeURIComponent(strategy) : ""), {});
+        await api("news-reviews/run", {});
         feedback.textContent = Object.keys(reviewFilters).length
             ? "Run saved. Clear filters if it is outside your current view."
             : "Run saved. Open its decisions in Run history.";
@@ -766,6 +995,211 @@ el("run-news-review").addEventListener("click", async event => {
 });
 
 bind("watch-form", save("watchlist"));
+function trendLine(values, label, {miniature = false, dates, formatValue, onPoint} = {}) {
+    const canvas = node("canvas", null, miniature ? "quarter-trend" : "ticker-price-trend");
+    canvas.width = miniature ? 240 : 680;
+    canvas.height = miniature ? 84 : 270;
+    canvas.setAttribute("role", "img");
+    canvas.setAttribute("aria-label", label);
+    const context = canvas.getContext("2d");
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    const tickCount = miniature ? 2 : 4;
+    const roughStep = (max - min || Math.max(1, Math.abs(max) * 0.02)) / tickCount;
+    const magnitude = 10 ** Math.floor(Math.log10(roughStep));
+    const step = ([1, 2, 2.5, 5, 10].find(value => value * magnitude >= roughStep) || 10) * magnitude;
+    const low = Math.floor(min / step) * step;
+    const high = Math.max(low + step, Math.ceil(max / step) * step);
+    const left = miniature ? 53 : 79;
+    const right = canvas.width - 14;
+    const top = 10;
+    const baseline = canvas.height - (miniature ? 22 : 29);
+    const y = value => top + (baseline - top) * (high - value) / (high - low);
+    const x = index => left + index * (right - left) / Math.max(1, values.length - 1);
+    context.font = miniature ? "13px system-ui" : "15px system-ui";
+    context.fillStyle = "#506761";
+    context.lineWidth = 1;
+    context.textAlign = "right";
+    context.textBaseline = "middle";
+    for (let index = 0; index <= Math.round((high - low) / step); index++) {
+        const value = low + index * step;
+        const at = y(value);
+        context.strokeStyle = "#d9e4df";
+        context.beginPath();
+        context.moveTo(left, at);
+        context.lineTo(right, at);
+        context.stroke();
+        context.fillText(formatValue(value), left - 5, at);
+    }
+    context.strokeStyle = "#82968d";
+    context.beginPath();
+    context.moveTo(left, top);
+    context.lineTo(left, baseline);
+    context.lineTo(right, baseline);
+    context.stroke();
+    const last = dates.length - 1;
+    const ticks = [...new Set(Array.from({length: miniature ? 3 : 5}, (_, i) =>
+        Math.round(i * last / (miniature ? 2 : 4))))];
+    for (const index of ticks) {
+        context.textAlign = index === 0 ? "left" : index === last ? "right" : "center";
+        context.fillText(dates[index], x(index), baseline + (miniature ? 11 : 15));
+    }
+    context.strokeStyle = values.at(-1) >= values[0] ? "#277356" : "#ad473b";
+    context.lineWidth = miniature ? 3 : 2.5;
+    context.beginPath();
+    values.forEach((value, index) => {
+        if (index === 0) context.moveTo(x(index), y(value));
+        else context.lineTo(x(index), y(value));
+    });
+    context.stroke();
+    context.fillStyle = context.strokeStyle;
+    context.beginPath();
+    context.arc(x(values.length - 1), y(values.at(-1)), 3, 0, 2 * Math.PI);
+    context.fill();
+    if (onPoint) {
+        canvas.addEventListener("pointermove", event => {
+            const bounds = canvas.getBoundingClientRect();
+            const position = (event.clientX - bounds.left) * canvas.width / bounds.width;
+            const index = Math.round((position - left) * last / (right - left));
+            onPoint(Math.max(0, Math.min(last, index)));
+        });
+    }
+    return canvas;
+}
+
+function changeBadge(value) {
+    const label = value > 0 ? "▲ +" : value < 0 ? "▼ " : "";
+    return node("strong", label + percent(value), value > 0 ? "portfolio-gain" : value < 0 ? "portfolio-loss" : "");
+}
+
+const tickerDialog = el("ticker-details");
+const detailDate = new Intl.DateTimeFormat("en-US", {timeZone: "America/New_York",
+    month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short"});
+const chartTime = new Intl.DateTimeFormat("en-US", {timeZone: "America/New_York", hour: "numeric", minute: "2-digit"});
+const chartDate = new Intl.DateTimeFormat("en-US", {timeZone: "America/New_York", month: "short", day: "numeric"});
+const chartYearDate = new Intl.DateTimeFormat("en-US", {timeZone: "UTC", month: "short", year: "2-digit"});
+let detailSymbol;
+let trendRequest = 0;
+
+async function loadTickerTrend(period) {
+    const request = ++trendRequest;
+    const status = el("ticker-details-status");
+    const chart = el("ticker-details-chart");
+    for (const button of el("ticker-details-periods").querySelectorAll("button")) {
+        button.setAttribute("aria-pressed", String(button.dataset.period === period));
+    }
+    status.textContent = "Loading price history…";
+    chart.replaceChildren();
+    try {
+        const result = await api("watchlist/trend/" + encodeURIComponent(detailSymbol) +
+            "?" + new URLSearchParams({period}));
+        if (request !== trendRequest || !tickerDialog.open) return;
+        if (!result.points.length) {
+            status.textContent = "No completed price bars are available for this period.";
+            return;
+        }
+        const first = result.points[0];
+        const last = result.points.at(-1);
+        const formatTime = value => value.includes("T") ? detailDate.format(new Date(value)) : value;
+        const returnText = result.change_pct == null ? "" : " · " + percent(result.change_pct) + " over this range";
+        status.textContent = result.source + " · " + result.interval;
+        if (result.change_pct != null) status.append(document.createTextNode(" · "), changeBadge(result.change_pct));
+        const dateLabel = value => {
+            if (period === "day") return chartTime.format(new Date(value));
+            if (period === "week") return chartDate.format(new Date(value)) + " " + chartTime.format(new Date(value));
+            if (period === "year") return chartYearDate.format(new Date(value));
+            return value.slice(5).replace("-", "/");
+        };
+        const point = node("p", null, "meta");
+        const showPoint = index => {
+            const selected = result.points[index];
+            point.textContent = formatTime(selected.time) + " · " + money(selected.price);
+        };
+        showPoint(result.points.length - 1);
+        chart.append(trendLine(result.points.map(point => point.price),
+            "Price trend from " + money(first.price) + " to " + money(last.price) + returnText,
+            {dates: result.points.map(point => dateLabel(point.time)), formatValue: money, onPoint: showPoint}), point);
+    } catch (error) {
+        if (request === trendRequest && tickerDialog.open) status.textContent = error.message;
+    }
+}
+
+function openTickerDetails(symbol, item) {
+    detailSymbol = symbol;
+    el("ticker-details-title").textContent = item ? symbol + " · " + item.name : symbol;
+    const evidence = el("ticker-details-evidence");
+    evidence.replaceChildren();
+    if (item) {
+        evidence.append(node("p", "Screen evidence · 20 sessions " + percent(item.return_20_pct) +
+            " vs. SPY " + percent(item.benchmark_20_pct) + " · 63 sessions " + percent(item.return_63_pct) +
+            " · Volatility " + percent(item.volatility_20_pct) + " · Drawdown " + percent(item.drawdown_63_pct) +
+            " · Avg. daily dollar volume " + money(item.average_dollar_volume), "meta"));
+        if (item.filing) evidence.append(linkFor(item.filing), document.createTextNode(" · " + item.filing.date));
+    }
+    tickerDialog.showModal();
+    void loadTickerTrend("month");
+}
+
+for (const button of el("ticker-details-periods").querySelectorAll("button")) {
+    button.addEventListener("click", () => void loadTickerTrend(button.dataset.period));
+}
+el("ticker-details-analyze").addEventListener("click", async () => {
+    tickerDialog.close();
+    try { await openAnalysis(detailSymbol); }
+    catch (error) { notice(error.message, true); }
+});
+
+async function loadWatchSuggestions() {
+    const button = el("load-watch-suggestions");
+    if (button.disabled) return;
+    const status = el("watch-suggestions-status");
+    const container = el("watch-suggestions");
+    button.disabled = true;
+    status.textContent = "Screening companies…";
+    container.replaceChildren();
+    try {
+        const result = await api("watchlist/suggestions");
+        status.textContent = result.candidates.length
+            ? result.source + " daily bars through " + result.as_of + " · " + result.covered + "/" + result.screened + " companies with complete history"
+            : result.message;
+        const existing = new Set([...(workspace.state.watchlist || []), ...Object.keys(workspace.state.holdings || {})]);
+        for (const item of result.candidates.filter(candidate => !existing.has(candidate.symbol))) {
+            const card = node("div", null, "row suggestion-row");
+            const info = node("div");
+            info.append(node("strong", item.symbol + " · " + money(item.price)),
+                node("p", item.name, "meta"), node("p",
+                item.price_time ? easternTime.format(new Date(item.price_time)) + " · Alpaca " + item.price_feed.toUpperCase()
+                    : "Daily close · " + result.as_of, "meta"));
+            info.append(node("p", "Beat SPY by " + item.relative_20_points.toFixed(1) +
+                " points over 20 sessions with a " + percent(item.drawdown_63_pct) + " quarter drawdown.", "meta"));
+            card.dataset.symbol = item.symbol;
+            const trend = node("div");
+            const quarter = node("div", "Quarter ", "meta");
+            quarter.append(changeBadge(item.return_63_pct));
+            trend.append(quarter,
+                trendLine([0, ...item.quarter_trend], "Quarter return " + percent(item.return_63_pct), {
+                    miniature: true, dates: item.quarter_trend_dates.map(value => value.slice(5).replace("-", "/")),
+                    formatValue: value => value.toFixed(1).replace(/\.0$/, "") + "%",
+                }));
+            const actions = node("div", null, "suggestion-actions");
+            actions.append(action("Details", () => openTickerDetails(item.symbol, item)),
+                action("Add", async () => {
+                    await api("watchlist", {symbol: item.symbol});
+                    card.remove();
+                    notice(item.symbol + " added to your watchlist.");
+                    await refresh();
+                }));
+            actions.lastElementChild.setAttribute("aria-label", "Add " + item.symbol + " to Watchlist");
+            card.append(info, trend, actions);
+            container.append(card);
+        }
+    } catch (error) {
+        status.textContent = error.message;
+    } finally {
+        button.disabled = false;
+    }
+}
+el("load-watch-suggestions").addEventListener("click", loadWatchSuggestions);
 el("cancel-holding-edit").addEventListener("click", () => setHoldingEditor());
 bind("holding-form", async data => {
     if (!(data.shares > 0)) throw Error("Enter positive shares. Use Delete to remove a holding.");
@@ -904,8 +1338,10 @@ for (const button of document.querySelectorAll("nav button[data-tab]")) {
         notice("");
         if (button.dataset.tab === "today") void refreshNews();
         if (button.dataset.tab === "news-reviews") void loadReviews(reviewPage);
+        if (button.dataset.tab === "model-comparison") void loadComparisons();
         try {
             await refresh();
+            if (button.dataset.tab === "today") void loadWatchSuggestions();
             if (button.dataset.tab === "security") await loadUsers();
         } catch (error) { notice(error.message, true); }
     });
@@ -916,4 +1352,4 @@ void refreshNews();
 setInterval(() => {
     if (!document.hidden && !el("today").hidden) void refreshNews();
 }, 60_000);
-refresh().catch(error => notice(error.message, true));
+refresh().then(loadWatchSuggestions).catch(error => notice(error.message, true));

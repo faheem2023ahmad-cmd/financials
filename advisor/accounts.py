@@ -9,6 +9,7 @@ import ssl
 import time
 from contextlib import closing
 from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 from threading import Lock
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -88,31 +89,38 @@ class PasswordChange(Login):
 
 
 def send_code(email, code):
-    sender = os.getenv("SMTP_USERNAME", "").strip()
-    password = os.getenv("SMTP_APP_PASSWORD", "").replace(" ", "")
-    if not sender or not password:
-        raise store.StoreError("Verification email is currently unavailable. Try again after email delivery is configured.")
-    message = EmailMessage()
-    message["From"], message["To"], message["Subject"] = sender, email, "Verify your Financial Advisor email"
-    message.set_content(f"Enter this code in Financial Advisor to verify your email:\n\n{code}\n\n"
-                        "It expires in 30 minutes. If you did not request it, ignore this email.")
     try:
-        port = os.getenv("SMTP_PORT", "465")
-        context = ssl.create_default_context()
-        if port == "465":
-            connection = smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=12, context=context)
-        elif port == "587":
-            connection = smtplib.SMTP("smtp.gmail.com", 587, timeout=12)
-        else:
-            raise store.StoreError("SMTP_PORT must be 465 or 587.")
-        with connection as smtp:
-            if port == "587":
-                smtp.starttls(context=context)
-            smtp.login(sender, password)
-            smtp.send_message(message)
+        send_email(email, "Verify your Financial Advisor email",
+                   f"Enter this code in Financial Advisor to verify your email:\n\n{code}\n\n"
+                   "It expires in 30 minutes. If you did not request it, ignore this email.")
     except (OSError, smtplib.SMTPException) as exc:
         logging.getLogger(__name__).warning("Verification email delivery failed (%s).", type(exc).__name__)
         raise store.StoreError("Verification email could not be sent. Try again later.") from None
+
+
+def send_email(email, subject, body):
+    sender = os.getenv("SMTP_USERNAME", "").strip()
+    password = os.getenv("SMTP_APP_PASSWORD", "").replace(" ", "")
+    if not sender or not password:
+        raise store.StoreError("Email delivery is currently unavailable. Try again after email delivery is configured.")
+    message = EmailMessage()
+    message["From"], message["To"], message["Subject"] = sender, email, subject
+    message["Date"] = formatdate(usegmt=True)
+    message["Message-ID"] = make_msgid(domain=sender.rsplit("@", 1)[-1])
+    message.set_content(body)
+    port = os.getenv("SMTP_PORT", "465")
+    context = ssl.create_default_context()
+    if port == "465":
+        connection = smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=12, context=context)
+    elif port == "587":
+        connection = smtplib.SMTP("smtp.gmail.com", 587, timeout=12)
+    else:
+        raise store.StoreError("SMTP_PORT must be 465 or 587.")
+    with connection as smtp:
+        if port == "587":
+            smtp.starttls(context=context)
+        smtp.login(sender, password)
+        smtp.send_message(message)
 
 
 def _issue_code(user_id, email):

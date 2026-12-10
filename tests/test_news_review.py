@@ -7,6 +7,20 @@ from advisor.backtest import measure
 
 
 class NewsReviewTest(unittest.TestCase):
+    def test_market_schedule_anchors_to_open_and_includes_regular_and_early_close(self):
+        for day, open_hour, close_hour in [(date(2026, 1, 5), 14, 21), (date(2026, 7, 2), 13, 17)]:
+            with self.subTest(day=day):
+                opens = datetime(day.year, day.month, day.day, open_hour, 30, tzinfo=timezone.utc)
+                closes = opens.replace(hour=close_hour, minute=0)
+                session = opens, closes
+                slot = news_review._market_review_slot
+                self.assertIsNone(slot(opens - timedelta(seconds=1), session, 60))
+                self.assertEqual(slot(opens, session, 60), opens)
+                self.assertEqual(slot(opens + timedelta(minutes=75), session, 60), opens + timedelta(hours=1))
+                self.assertEqual(slot(closes, session, 60), closes)
+                self.assertIsNone(slot(closes + timedelta(minutes=1), session, 60))
+                self.assertIsNone(slot(opens, None, 60))
+
     def test_hourly_reviews_keep_signal_when_trade_ages_and_audit_a_price_change(self):
         scheduled = datetime(2026, 1, 5, 23, tzinfo=timezone.utc)
         state = {

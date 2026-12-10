@@ -13,14 +13,24 @@
 <button data-tab="today">Today</button><button data-tab="analyze">Analyze</button><button data-tab="portfolio">My Portfolio</button>
 <button data-tab="plans">My Plans</button><button data-tab="journal">Journal &amp; Practice</button><button data-tab="reviews">Reviews</button>
 <button data-tab="news-reviews">News Reviews</button>
+<button data-tab="model-comparison">Model Comparison</button>
 <button data-tab="security" id="admin-nav" hidden>Users &amp; Security</button>
 <button id="sign-out" type="button">Sign out</button>
 </nav>
 <main>
 <p id="message" role="status" aria-live="polite"></p>
-<section id="today"><h1>Today</h1><div class="grid">
+<section id="today"><h1>Today</h1><div class="watch-overview"><div class="watch-sidebar">
 <article><h2>Watchlist</h2><form id="watch-form"><label>Ticker<input name="symbol" required maxlength="12"></label><button>Add</button></form><div id="watchlist"></div></article>
-<article><h2>Rule alerts</h2><div id="alerts"></div></article></div><article><h2>Watchlist briefing</h2><button id="brief-button" type="button">Load briefing</button><div id="briefing"></div></article>
+<article><h2>Rule alerts</h2><div id="alerts"></div></article>
+</div>
+  <article class="watch-suggestions" aria-labelledby="watch-suggestions-title">
+    <div class="news-heading"><h2 id="watch-suggestions-title">Suggested tickers</h2>
+      <button id="load-watch-suggestions" class="secondary-button" type="button">Refresh suggestions</button></div>
+    <p id="watch-suggestions-status" class="meta" role="status">Loading suggestions…</p>
+    <div id="watch-suggestions"></div>
+    <details><summary>Screen and ranking criteria</summary><p class="meta">Candidates need positive 20- and 63-session returns and must beat SPY over 20 sessions. The screen caps annualized volatility at 35% and quarter drawdown at 15%, and requires at least $10 million in average daily dollar volume. Ranking favors recent outperformance and quarter returns, with penalties for drawdown and volatility.</p></details>
+  </article>
+</div><article><h2>Watchlist briefing</h2><button id="brief-button" type="button">Load briefing</button><div id="briefing"></div></article>
 <article aria-labelledby="market-news-title">
 <div class="news-heading"><h2 id="market-news-title">Financial news</h2><button id="refresh-news" type="button">Refresh news</button></div>
 <div class="table-wrap"><table class="news-table" aria-labelledby="market-news-title" hidden>
@@ -92,11 +102,15 @@
 <div id="backtest-results" role="status"></div></article></section>
 <section id="news-reviews" hidden>
   <div class="report-heading">
-    <div><h1>News Reviews</h1><p>Review scheduled and on-demand stock decisions.</p></div>
-    <div><label>Strategy<select id="review-strategy"><option value="">Configured default</option><option value="short">Short term</option><option value="medium">Medium term</option><option value="long">Long term</option></select></label>
-    <button id="run-news-review" type="button">Run analysis now</button></div>
+    <div><h1>News Reviews</h1><p>OpenAI opinions for watchlist and portfolio tickers.</p></div>
+    <button id="run-news-review" type="button">Run OpenAI analysis</button>
   </div>
   <p id="review-feedback" role="status" class="meta"></p>
+  <article id="review-changes" aria-labelledby="review-changes-title" hidden>
+    <h2 id="review-changes-title">Decision changes</h2>
+    <p id="review-changes-meta" class="meta"></p>
+    <ul id="review-changes-list"></ul>
+  </article>
   <form id="review-filters" class="card report-filters">
     <label>Ticker<input name="symbol" maxlength="12" placeholder="All tickers"></label>
     <label>From (ET)<input name="start" type="datetime-local"></label>
@@ -131,6 +145,27 @@
     </div>
   </article>
 </section>
+<section id="model-comparison" hidden>
+  <h1>Model Comparison</h1>
+  <article>
+    <form id="compare-models">
+      <fieldset><legend>Models to run</legend><div id="comparison-providers"></div></fieldset>
+      <p class="meta">Selected providers receive the same public market evidence for your watchlist and portfolio tickers.</p>
+      <p class="meta">Run all four models to get a final OpenAI conclusion. OpenAI and Gemini carry 35% each. Nemotron and Muse carry 15% each.</p>
+      <button id="run-comparison" type="submit" disabled>Run comparison</button>
+    </form>
+    <p id="comparison-status" class="meta" role="status"></p>
+  </article>
+  <article>
+    <h2>Comparison history</h2>
+    <label>Review <select id="comparison-run" disabled></select></label>
+    <div id="comparison-pages" class="report-pagination" hidden>
+      <button id="comparison-prev" type="button">Previous</button>
+      <button id="comparison-next" type="button">Next</button>
+    </div>
+    <div id="comparison-results" class="comparison-results"></div>
+  </article>
+</section>
 <section id="security" hidden>
   <h1>Users &amp; Security</h1>
   <article><h2>Accounts</h2><div id="admin-users"></div></article>
@@ -139,5 +174,19 @@
   <article id="admin-portfolio" hidden><h2 id="admin-portfolio-title" tabindex="-1">Portfolio</h2><div id="admin-portfolio-rows"></div></article>
 </section>
 </main>
+<dialog id="ticker-details" aria-labelledby="ticker-details-title">
+  <div class="news-heading"><h2 id="ticker-details-title">Ticker details</h2>
+    <form method="dialog"><button class="secondary-button" value="close">Close</button></form></div>
+  <div id="ticker-details-periods" class="trend-periods" aria-label="Chart period">
+    <button type="button" data-period="day" aria-pressed="false">Day</button>
+    <button type="button" data-period="week" aria-pressed="false">Week</button>
+    <button type="button" data-period="month" aria-pressed="true">Month</button>
+    <button type="button" data-period="year" aria-pressed="false">1 Year</button>
+  </div>
+  <p id="ticker-details-status" class="meta" role="status"></p>
+  <div id="ticker-details-chart"></div>
+  <div id="ticker-details-evidence"></div>
+  <button id="ticker-details-analyze" class="secondary-button" type="button">Open full analysis</button>
+</dialog>
 </body>
 </html>

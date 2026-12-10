@@ -15,11 +15,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import accounts, intelligence, store
+from . import accounts, intelligence, model_comparison, store
 from .analysis import analyze, explain, plan_check, prices, ticker, valuation
 from .history import request_counts
 from .market_sources import alpaca_news, portfolio_trades
-from .news_review import monitor_reviews, review_history, run_review
+from .watchlist_suggestions import suggestions, ticker_trend
+from .news_review import monitor_reviews, review_history
 
 load_dotenv()
 web = Path(__file__).parent / "web"
@@ -218,21 +219,47 @@ def news_reviews(symbol: str = "", start: datetime | None = None, end: datetime 
 
 
 @app.post("/api/news-reviews/run", dependencies=[Depends(require_user)])
-def start_news_review(strategy: str | None = None):
-    requested = strategy
-    strategy = strategy or os.getenv("NEWS_REVIEW_STRATEGY") or None
-    if strategy is not None and strategy not in intelligence.HORIZONS:
-        raise ValueError("Choose short, medium or long.")
-    if requested and (mode() != "connected" or not intelligence.enabled()):
-        raise HTTPException(409, "Hybrid strategies require connected mode and market intelligence.")
+def start_news_review():
     try:
-        saved = run_review(datetime.now(timezone.utc).replace(microsecond=0), mode(), trigger="manual", strategy=strategy)
+        saved = run_review(datetime.now(timezone.utc), mode(), trigger="manual")
     except Exception as exc:
         logging.getLogger(__name__).warning("Manual news review could not be saved (%s).", type(exc).__name__)
         raise store.StoreError("The review could not be saved. Check the database and app logs.") from None
     if not saved:
         raise HTTPException(409, "A review is already running or was just started. Try again shortly.")
     return {"saved": True}
+
+
+def run_review(at, market_mode, trigger):
+    return model_comparison.run(at, market_mode, ("openai",), trigger=trigger)
+
+
+class ComparisonRequest(BaseModel):
+    providers: list[str] = Field(min_length=1, max_length=4)
+
+
+@app.get("/api/model-comparisons", dependencies=[Depends(require_user)])
+def model_comparisons(page: int = 1):
+    if not 1 <= page <= 100000:
+        raise ValueError("Invalid page number.")
+    try:
+        return model_comparison.history(page)
+    except Exception as exc:
+        raise store.StoreError("Model comparison history is unavailable. Check the database migration and permissions.") from exc
+
+
+@app.post("/api/model-comparisons/run", dependencies=[Depends(require_user)])
+def run_model_comparison(body: ComparisonRequest):
+    if set(body.providers) - model_comparison.PROVIDERS.keys() or len(set(body.providers)) != len(body.providers):
+        raise ValueError("Choose distinct supported model providers.")
+    try:
+        identifier = model_comparison.run(datetime.now(timezone.utc), mode(), body.providers)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Model comparison could not be saved (%s).", type(exc).__name__)
+        raise store.StoreError("The comparison could not be saved. Check the database migration and permissions.") from None
+    if not identifier:
+        raise HTTPException(409, "A review is already running. Try again shortly.")
+    return {"id": identifier}
 
 
 @app.get("/api/intelligence/{symbol}", dependencies=[Depends(require_user)])
@@ -277,6 +304,17 @@ def analysis_route(symbol: str, horizon: str = "trade"):
     state, _ = store.read()
     plan = state.get("plans", {}).get(f"{result['symbol']}:{horizon}")
     return {**result, "checks": plan_check(plan, result) if plan else [], "plan": plan}
+
+
+@app.get("/api/watchlist/suggestions", dependencies=[Depends(require_user)])
+def watchlist_suggestions():
+    state, _ = store.read()
+    return suggestions(state, mode())
+
+
+@app.get("/api/watchlist/trend/{symbol}", dependencies=[Depends(require_user)])
+def watchlist_trend(symbol: str, period: str = "month"):
+    return ticker_trend(ticker(symbol), period, mode())
 
 
 @app.get("/api/briefing", dependencies=[Depends(require_user)])

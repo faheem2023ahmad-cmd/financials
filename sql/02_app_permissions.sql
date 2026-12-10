@@ -48,3 +48,7 @@
 -- GRANT SELECT ON OBJECT::dbo.AuthorizedResearchExcerpt TO [YOUR_DATABASE_USER];
 -- GRANT SELECT ON OBJECT::dbo.StrategyConfiguration TO [YOUR_DATABASE_USER];
 -- GRANT SELECT, INSERT ON OBJECT::dbo.BacktestResult TO [YOUR_DATABASE_USER];
+
+-- Runtime permissions after applying 08_model_comparisons.sql.
+-- GRANT SELECT, INSERT ON OBJECT::dbo.ModelComparisonRun TO [YOUR_DATABASE_USER];
+-- GRANT SELECT, INSERT ON OBJECT::dbo.ModelComparisonOpinion TO [YOUR_DATABASE_USER];

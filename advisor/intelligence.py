@@ -9,15 +9,15 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 import pyodbc
 
 from . import macro, store, technicals
 from .earnings import earnings_profile
 from .fundamentals import company_facts, sec_payload, valuation_metrics
-from .history import ADJUSTMENT, EASTERN, cached_history, load_history
-from .market_sources import _filing_url, alpaca_feed, safe_url
+from .history import EASTERN, cached_history, load_history
+from .market_sources import _filing_url, safe_url
 from .supplementary import news_events, options_profile, ownership_disclosures, short_activity
 
 logger = logging.getLogger(__name__)
@@ -241,42 +241,11 @@ def refresh_tracked_history():
             _section(f"{symbol} {timeframe}", lambda: load_history(symbol, timeframe), gaps)
 
 
-def review_fresh_daily_bars():
-    from .decision_engine import VERSION
-    from .news_review import run_review
-
-    strategy = os.getenv("NEWS_REVIEW_STRATEGY")
-    if strategy not in HORIZONS:
-        return
-    with closing(store.connection()) as conn:
-        due = conn.execute(
-            "WITH tracked AS (SELECT UserId,symbol FROM dbo.UserWatchlistTicker "
-            "UNION SELECT UserId,symbol FROM dbo.UserPortfolioHolding WHERE shares>0), "
-            "sessions AS (SELECT t.UserId,MAX(s.CheckedThroughUtc) AS Newest FROM tracked t "
-            "JOIN dbo.MarketHistorySync s ON s.Symbol=t.symbol "
-            "WHERE s.Provider='alpaca' AND s.Timeframe='1Day' AND s.Feed=? AND s.Adjustment=? "
-            "AND JSON_VALUE(s.Quality, '$.latest_bar_session')=JSON_VALUE(s.Quality, '$.latest_completed_session') "
-            "GROUP BY t.UserId) SELECT s.UserId FROM sessions s JOIN dbo.AdvisorUser u ON u.UserId=s.UserId "
-            "WHERE u.IsEnabled=1 AND u.VerifiedAt IS NOT NULL AND u.MustChangePassword=0 "
-            "AND NOT EXISTS (SELECT 1 FROM dbo.UserNewsReviewRun r WHERE r.UserId=s.UserId "
-            "AND r.Model=? AND r.CompletedAtUtc>=s.Newest AND r.Status='completed')",
-            alpaca_feed(), ADJUSTMENT, VERSION,
-        ).fetchall()
-    for (user_id,) in due:
-        with store.for_user(user_id):
-            try:
-                run_review(datetime.now(timezone.utc).replace(microsecond=0), "connected", strategy=strategy)
-            except (ValueError, store.StoreError, pyodbc.Error) as exc:
-                logger.warning("A new-session assessment was deferred (%s).", type(exc).__name__)
-
-
 async def monitor_history():
     interval = max(60, int(os.getenv("HISTORY_INGEST_INTERVAL_SECONDS", "3600")))
     while True:
         try:
             await asyncio.to_thread(refresh_tracked_history)
-            if os.getenv("NEWS_REVIEW_ON_NEW_DAILY_BAR", "").lower() == "true":
-                await asyncio.to_thread(review_fresh_daily_bars)
         except (ValueError, store.StoreError, pyodbc.Error) as exc:
             logger.warning("History refresh deferred (%s).", type(exc).__name__)
         await asyncio.sleep(interval)

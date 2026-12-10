@@ -14,12 +14,20 @@ from urllib.parse import urlsplit
 from . import store
 from . import decision_engine, intelligence
 from .analysis import fmp_evidence, positive
+from .history import AlpacaHistory, EASTERN
 from .market_sources import alpaca_news, edgar_company_review, market_provider, portfolio_trades
 from .trade_checks import benchmark_comparison, catalyst_is_near, economic_events, recent_bars, sector_proxy, technical_checks
 
 
 logger = logging.getLogger(__name__)
 POLICY = "rules-v1"
+PRIOR_OPENAI_DECISION = (
+    "OUTER APPLY (SELECT TOP (1) p.Decision FROM dbo.UserNewsReviewDecision p "
+    "JOIN dbo.UserNewsReviewRun r ON r.UserId=p.UserId AND r.ScheduledAtUtc=p.ScheduledAtUtc "
+    "WHERE p.UserId=d.UserId AND p.Symbol=d.Symbol AND p.ScheduledAtUtc<d.ScheduledAtUtc "
+    "AND p.Status='completed' AND r.Status='completed' AND p.Decision IS NOT NULL "
+    "AND r.Model NOT IN ('rules-v1','hybrid-v1') ORDER BY p.ScheduledAtUtc DESC) prior "
+)
 
 
 def _unique_news(stories):
@@ -207,6 +215,19 @@ def _material_inputs(item, cash, budget, market_mode):
     }
 
 
+def _buy_quantity(price, budget, max_loss, downside_level):
+    if budget is None or budget <= 0 or price is None or price <= 0:
+        return 0, budget
+    share_price = Decimal(str(price))
+    affordable = budget // share_price
+    if max_loss is not None:
+        if downside_level is None or downside_level >= price:
+            return 0, budget
+        downside = share_price - Decimal(str(downside_level))
+        affordable = min(affordable, Decimal(str(max_loss)) // downside)
+    return int(affordable), budget - affordable * share_price
+
+
 def _decision(inputs, budget):
     price = inputs["reference_price"]
     held = inputs["held_shares"]
@@ -226,16 +247,9 @@ def _decision(inputs, budget):
         action, description = "hold", "The stock needs a positive five-session return and must at least match SPY over those sessions."
     else:
         action, description = "buy", "The setup passed the entry checks and the stock rose over five sessions while at least matching SPY."
-        if budget is not None:
-            share_price = Decimal(str(price))
-            affordable = budget // share_price
-            max_loss = inputs["max_planned_loss_usd"]
-            if max_loss is not None:
-                downside = Decimal(str(price)) - Decimal(str(inputs["downside_level"]))
-                affordable = min(affordable, Decimal(str(max_loss)) // downside)
-            if affordable > 0:
-                shares = float(affordable)
-                budget -= affordable * share_price
+        quantity, budget = _buy_quantity(price, budget, inputs["max_planned_loss_usd"], inputs["downside_level"])
+        if quantity:
+            shares = float(quantity)
         if shares is None:
             description += " The recorded cash and planned-loss limits did not produce a whole-share quantity."
     return {"status": "completed", "decision": action, "shares": shares, "description": description, "sources": []}, budget
@@ -459,7 +473,7 @@ def run_review(scheduled, market_mode, trigger="scheduled", strategy=None):
 
 def review_history(symbol, start, end, page):
     user_id = store.owner_id()
-    conditions, params = ["r.UserId = ?"], [user_id]
+    conditions, params = ["r.UserId = ?", "r.Model NOT IN ('rules-v1', 'hybrid-v1')"], [user_id]
     if symbol:
         conditions.append("EXISTS (SELECT 1 FROM dbo.UserNewsReviewDecision d WHERE d.UserId = r.UserId "
                           "AND d.ScheduledAtUtc = r.ScheduledAtUtc AND d.Symbol = ?)")
@@ -486,20 +500,23 @@ def review_history(symbol, start, end, page):
             if decisions_by_run:
                 placeholders = ", ".join("?" for _ in decisions_by_run)
                 query = (
-                    "SELECT ScheduledAtUtc, Symbol, HeldShares, Price, PriceDate, Status, Decision, SuggestedShares, "
-                    "Description, Evidence FROM dbo.UserNewsReviewDecision "
-                    f"WHERE UserId = ? AND ScheduledAtUtc IN ({placeholders})"
+                    "SELECT d.ScheduledAtUtc,d.Symbol,d.HeldShares,d.Price,d.PriceDate,d.Status,d.Decision,"
+                    "d.SuggestedShares,d.Description,d.Evidence,prior.Decision FROM dbo.UserNewsReviewDecision d "
+                    + PRIOR_OPENAI_DECISION
+                    + f"WHERE d.UserId = ? AND d.ScheduledAtUtc IN ({placeholders})"
                 )
                 args = (user_id, *decisions_by_run)
                 if symbol:
-                    query += " AND Symbol = ?"
+                    query += " AND d.Symbol = ?"
                     args += (symbol,)
-                for slot, ticker, held, price, price_date, state, decision, shares, reason, evidence in cursor.execute(
-                    query + " ORDER BY Symbol", *args
+                for slot, ticker, held, price, price_date, state, decision, shares, reason, evidence, prior in cursor.execute(
+                    query + " ORDER BY d.Symbol", *args
                 ):
                     decisions_by_run[slot].append({
                         "symbol": ticker, "held_shares": held, "price": price, "price_date": price_date,
                         "status": state, "decision": decision, "suggested_shares": shares,
+                        "previous_decision": prior,
+                        "decision_changed": state == "completed" and prior is not None and decision is not None and decision != prior,
                         "description": reason, "evidence": json.loads(evidence),
                     })
             records = []
@@ -514,20 +531,47 @@ def review_history(symbol, start, end, page):
         raise store.StoreError("News review history is unavailable. Check the database migration and access.") from exc
 
 
+def _market_review_slot(now, session, interval):
+    if session is None:
+        return None
+    opens, closes = session
+    if now < opens or now >= closes + timedelta(minutes=1):
+        return None
+    if now >= closes:
+        return closes
+    step = timedelta(minutes=interval)
+    return opens + ((now - opens) // step) * step
+
+
 async def monitor_reviews(market_mode, interval):
-    step = interval * 60
+    from .model_comparison import run as run_comparison
+
+    last_slot = None
+    calendar = AlpacaHistory()
     while True:
-        timestamp = datetime.now(timezone.utc).timestamp()
-        slot = int(timestamp) // step * step
         try:
+            now = datetime.now(timezone.utc)
+            eastern = now.astimezone(EASTERN)
+            if eastern.weekday() >= 5 or not 9 <= eastern.hour <= 16:
+                await asyncio.sleep(60)
+                continue
+            day = eastern.date()
+            sessions = await asyncio.to_thread(calendar.sessions, day, day)
+            slot = _market_review_slot(datetime.now(timezone.utc), sessions.get(day), interval)
+            if slot is None or slot == last_slot:
+                await asyncio.sleep(10)
+                continue
             for user_id in await asyncio.to_thread(store.active_users):
                 with store.for_user(user_id):
                     try:
-                        await asyncio.to_thread(run_review, datetime.fromtimestamp(slot, timezone.utc), market_mode,
+                        await asyncio.to_thread(run_review, slot, market_mode,
                                                 strategy=os.getenv("NEWS_REVIEW_STRATEGY") or None)
+                        if os.getenv("NEWS_REVIEW_OPENAI_SCHEDULED", "").lower() == "true":
+                            await asyncio.to_thread(run_comparison, slot + timedelta(seconds=1),
+                                                    market_mode, ("openai",), trigger="scheduled")
                     except Exception as exc:
                         logger.warning("A workspace review could not be saved (%s).", type(exc).__name__)
+            last_slot = slot
         except Exception as exc:
-            logger.warning("News review could not be saved (%s). Check SQL schema and configuration.", type(exc).__name__)
-        delay = slot + step - datetime.now(timezone.utc).timestamp()
-        await asyncio.sleep(max(1, delay))
+            logger.warning("Scheduled news review deferred (%s). Check the exchange calendar and SQL access.", type(exc).__name__)
+        await asyncio.sleep(10)
