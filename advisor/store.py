@@ -42,7 +42,10 @@ def connection():
     value = os.getenv("AZURE_SQL_CONNECTION_STRING")
     if not value:
         raise StoreError("Set AZURE_SQL_CONNECTION_STRING and apply the schema.")
-    return pyodbc.connect(value, timeout=8)
+    try:
+        return pyodbc.connect(value, timeout=8)
+    except pyodbc.Error as exc:
+        raise StoreError("Cannot connect to the database. Please retry or check Azure SQL connectivity.") from exc
 
 
 # Each entry defines a table, its key width, and its stored columns in order.
@@ -207,7 +210,26 @@ def read():
         raise StoreError("Workspace unavailable. Check Azure SQL settings, schema and grants.") from exc
 
 
-def write(state, revision):
+def transaction_history(before=None):
+    with closing(connection()) as conn:
+        user = owner_id()
+        query = ("SELECT TOP (26) Id, RecordedAtUtc, Symbol, Side, Shares, Price, Total, "
+                 "CashBefore, CashAfter, RealizedPnL FROM dbo.UserPortfolioTransaction WHERE UserId=?")
+        params = [user]
+        if before is not None:
+            query += " AND Id < ?"
+            params.append(before)
+        rows = conn.execute(query + " ORDER BY Id DESC", *params).fetchall()
+        total = conn.execute("SELECT COALESCE(SUM(RealizedPnL),0) FROM dbo.UserPortfolioTransaction "
+                             "WHERE UserId=?", user).fetchval()
+        return {"transactions": [
+            {"id": row[0], "time": row[1].replace(tzinfo=timezone.utc), "symbol": row[2], "side": row[3],
+             "shares": row[4], "price": row[5], "total": row[6], "cash_before": row[7],
+             "cash_after": row[8], "realized": row[9]} for row in rows[:25]],
+            "has_more": len(rows) > 25, "realized": total}
+
+
+def write(state, revision, *, trade=None):
     try:
         with closing(connection()) as conn:
             conn.timeout = 10
@@ -219,6 +241,14 @@ def write(state, revision):
             if cursor.rowcount != 1:
                 raise Conflict("Workspace changed. Reload and try again.")
             _save_records(cursor, _read_records(cursor, user_id), _state_records(state), user_id)
+            if trade is not None:
+                cursor.execute(
+                    "INSERT dbo.UserPortfolioTransaction "
+                    "(UserId, Revision, Symbol, Side, Shares, Price, Total, CashBefore, CashAfter, RealizedPnL) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)", user_id, revision + 1, trade["symbol"], trade["side"],
+                    trade["shares"], trade["price"], trade["total"], trade["cash_before"],
+                    trade["cash_after"], trade["realized"],
+                )
             conn.commit()
     except Conflict:
         raise

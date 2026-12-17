@@ -137,3 +137,10 @@ canvas { display: block; width: 100%; height: auto; background: #f4f8f5; border-
 .trend-periods button[aria-pressed="true"] { background: var(--accent); color: white; }
 @media (max-width: 780px) { .watch-overview { grid-template-columns: 1fr; } }
 @media (max-width: 470px) { .suggestion-row { grid-template-columns: minmax(0, 1fr) 95px; } .suggestion-actions { grid-column: 1 / -1; } }
+
+.api-credit:not([hidden]), .review-buttons { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+.api-credit { margin: 14px 0; padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: #f3f7f4; }
+.api-credit strong { display: block; font-size: 1.55rem; font-variant-numeric: tabular-nums; }
+.api-credit p { flex: 1 1 230px; margin: 0; overflow-wrap: anywhere; }
+#trade-form label { flex: 1 1 130px; min-width: 0; }
+#trade-form input, #trade-form select { width: 100%; }

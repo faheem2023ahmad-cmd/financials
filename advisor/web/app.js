@@ -124,6 +124,7 @@ function fields(form, data) {
 async function refresh() {
     workspace = await api("workspace");
     el("admin-nav").hidden = !workspace.user?.admin;
+    el("extended-model").textContent = "Extended analysis uses " + workspace.extended_model + " with high reasoning. Extra API costs may apply.";
     const state = workspace.state;
     const existingTickers = new Set([...(state.watchlist || []), ...Object.keys(state.holdings || {})]);
     for (const candidate of el("watch-suggestions").children) {
@@ -440,10 +441,80 @@ async function deleteHolding(item) {
 
 let portfolioRequest = 0;
 
+const tradeForm = el("trade-form");
+let tradePortfolio;
+function previewTrade() {
+    const {side, symbol, price, shares} = tradeForm.elements;
+    const selling = side.value === "sell";
+    const button = tradeForm.querySelector("button");
+    button.textContent = selling ? "Record sell" : "Record buy";
+    if (!tradePortfolio) { button.disabled = true; return; }
+    const held = tradePortfolio.rows.find(item => item.symbol === symbol.value.trim().toUpperCase())?.shares || 0;
+    const value = Number(price.value) * Number(shares.value);
+    const cash = tradePortfolio.cash ?? 0;
+    const after = cash + (selling ? value : -value);
+    const invalid = selling ? Number(shares.value) > held : after < -1e-8;
+    button.disabled = invalid || !(value > 0);
+    el("trade-preview").textContent = "Shares held: " + held + " | Trade value: " + money(value) +
+        " | Buying power after trade: " + money(after) + (invalid ? (selling ? " | Insufficient shares" : " | Insufficient cash") : "");
+}
+tradeForm.addEventListener("input", previewTrade);
+function prepareTrade(item, side) {
+    fields(tradeForm, {side, symbol: item.symbol, shares: "", price: item.stale || !item.price_feed ? "" : item.price});
+    previewTrade();
+    tradeForm.elements.shares.focus();
+}
+bind("trade-form", async data => {
+    const saved = await api("portfolio/trade", {...data, revision: tradePortfolio.revision});
+    tradeForm.reset();
+    tradePortfolio = null;
+    setHoldingEditor();
+    el("trade-preview").textContent = "Trade saved. Buying power: " + money(saved.cash);
+    notice("Recorded " + data.side + " of " + data.shares + " " + saved.symbol + " for " + money(saved.value));
+    await refresh();
+});
+let historyRequest = 0;
+let oldestTrade;
+async function loadTrades(before = null) {
+    const request = ++historyRequest;
+    const more = el("older-trades");
+    const body = el("trade-history");
+    more.disabled = true;
+    if (!before) {
+        body.replaceChildren();
+        more.hidden = true;
+        el("trade-realized").textContent = "";
+    }
+    el("trade-status").textContent = "Loading transactions...";
+    try {
+        const data = await api("portfolio/transactions" + (before ? "?before=" + before : ""));
+        if (request !== historyRequest) return;
+        el("trade-realized").textContent = "Realized profit / loss on recorded sales: " + money(Number(data.realized));
+        for (const t of data.transactions) {
+            const line = body.insertRow();
+            const price = Number(t.price).toLocaleString("en-US", {style: "currency", currency: "USD", maximumFractionDigits: 8});
+            for (const value of [easternTime.format(new Date(t.time)), t.symbol, t.side.toUpperCase(),
+                Number(t.shares), price, money(t.total), t.realized == null ? "-" : money(t.realized),
+                money(t.cash_before), money(t.cash_after)]) line.insertCell().textContent = value;
+            oldestTrade = t.id;
+        }
+        more.hidden = !data.has_more;
+        el("trade-status").textContent = body.rows.length ? "" : "No trades recorded yet.";
+    } catch (error) {
+        if (request === historyRequest) el("trade-status").textContent = "Transaction history unavailable. " + error.message;
+    } finally {
+        if (request === historyRequest) more.disabled = false;
+    }
+}
+el("older-trades").addEventListener("click", () => loadTrades(oldestTrade));
+
 async function refreshPortfolio() {
     const request = ++portfolioRequest;
+    if (!el("portfolio").hidden) void loadTrades();
     const result = await api("portfolio");
     if (request !== portfolioRequest) return;
+    tradePortfolio = result;
+    previewTrade();
     const rows = result.rows;
     const table = node("table");
     const head = table.createTHead().insertRow();
@@ -468,7 +539,8 @@ async function refreshPortfolio() {
         edit.setAttribute("aria-label", "Edit " + item.symbol);
         const actions = line.insertCell();
         actions.className = "holding-actions";
-        actions.append(edit, remove,
+        actions.append(action("Buy", () => prepareTrade(item, "buy")),
+            action("Sell", () => prepareTrade(item, "sell")), edit, remove,
             action("Analyze", () => openAnalysis(item.symbol)),
             action("Scenario", () => fields(el("scenario-form"), {shares: item.shares, entry: item.price})),
             action("Add preview", () => fields(el("allocation-form"), {symbol: item.symbol, price: item.price})));
@@ -480,11 +552,12 @@ async function refreshPortfolio() {
     const missing = rows.filter(item => item.value == null || item.stale).map(item => item.symbol);
     const worth = complete ? total : rows.length ? null : 0;
     const metrics = [
+        ["Buying power", result.cash ?? 0],
         ["Total invested", invested],
         ["Current holdings value", worth],
         ["Unrealized profit / loss", complete || !rows.length ? pnl : null, true],
     ];
-    if (result.cash != null) metrics.push(["Total value including cash", worth == null ? null : worth + result.cash]);
+    metrics.push(["Total value including cash", worth == null ? null : worth + (result.cash ?? 0)]);
     el("portfolio-summary").replaceChildren(...metrics.map(([label, value, isPnl]) => {
         const tile = node("div");
         const sign = isPnl && value > 0 ? "+" : "";
@@ -537,7 +610,7 @@ function bind(id, callback, numeric = []) {
         for (const field of numeric) data[field] = data[field] === "" ? null : Number(data[field]);
         try { await callback(data, form); }
         catch (error) { notice(error.message, true); }
-        finally { button.disabled = false; }
+        finally { button.disabled = false; if (form === tradeForm) previewTrade(); }
     });
 }
 
@@ -610,12 +683,44 @@ let comparisonRuns = [];
 let comparisonLoaded = false;
 
 
+async function refreshCredit() {
+    if (!workspace?.user?.admin) return;
+    const cards = document.querySelectorAll(".api-credit");
+    for (const card of cards) {
+        card.hidden = false;
+        card.querySelector("button").disabled = true;
+    }
+    let data;
+    try { data = await api("openai-credit"); }
+    catch (error) { data = {usd: null, status: error.message}; }
+    for (const card of cards) {
+        card.querySelector("strong").textContent = money(data.usd);
+        card.querySelector("p").textContent = data.status;
+        card.querySelector("button").disabled = false;
+    }
+}
+for (const card of document.querySelectorAll(".api-credit")) {
+    card.querySelector("button").addEventListener("click", refreshCredit);
+}
+
+function openaiCost({cost, reused}) {
+    if (reused) return "Saved result reused \u00b7 $0.00 (no new call)";
+    if (!cost) return "Cost unavailable";
+    const price = cost.usd == null ? "Price unavailable" : "Est. $" + cost.usd.toFixed(6);
+    return price + " \u00b7 " + cost.input + " input (" + cost.cached + " cached) \u00b7 " + cost.output + " output tokens";
+}
+
 function renderComparison(run) {
     const output = el("comparison-results");
     output.replaceChildren();
     if (!run) {
         output.textContent = "No comparisons saved.";
         return;
+    }
+    for (const call of [...run.opinions, run.final]) {
+        if (call && (call.reused || "cost" in call) && ["openai", "final"].includes(call.provider)) {
+            output.append(row(call.provider === "final" ? "OpenAI final opinion" : "OpenAI review", openaiCost(call)));
+        }
     }
     if (!run.stocks.length) {
         output.append(...run.opinions.map(opinion =>
@@ -784,6 +889,7 @@ el("compare-models").addEventListener("submit", async event => {
     try {
         const data = await api("model-comparisons/run", {providers});
         if (await loadComparisons(1, data.id)) {
+            void refreshCredit();
             status.textContent = "Comparison saved.";
             if (providers.includes("openai")) reviewPage = 1;
         }
@@ -821,6 +927,7 @@ function openReview(run) {
         reviewLabel(run.trigger) + " · " + run.model + " · Saved " + easternTime.format(new Date(run.completed));
     el("review-detail-description").textContent = run.description || "";
     const summary = run.summary;
+    if ("cost" in summary) el("review-detail-meta").textContent += " \u00b7 " + openaiCost(summary);
     el("review-metrics").replaceChildren(...[
         ["Tickers reviewed", summary.reviewed_tickers], ["Holdings reviewed", summary.held_tickers],
         ["Buy decisions", summary.buy_tickers], ["Sell decisions", summary.sell_tickers],
@@ -948,7 +1055,8 @@ async function loadReviews(page = 1) {
             const button = node("button", "View decisions", "secondary-button");
             button.type = "button";
             button.addEventListener("click", () => openReview(run));
-            details.append(button);
+            details.append(button, node("p", run.model, "meta"));
+            if ("cost" in run.summary) details.append(node("p", openaiCost(run.summary), "meta"));
             row.append(node("td", easternTime.format(new Date(run.time))), node("td", reviewLabel(run.trigger)),
                 state, node("td", run.summary.reviewed_tickers), node("td", run.summary.buy_tickers),
                 node("td", run.summary.sell_tickers), details);
@@ -976,13 +1084,14 @@ el("reset-review-filters").addEventListener("click", () => {
 });
 el("review-previous").addEventListener("click", () => void loadReviews(reviewPage - 1));
 el("review-next").addEventListener("click", () => void loadReviews(reviewPage + 1));
-el("run-news-review").addEventListener("click", async event => {
+for (const id of ["run-news-review", "run-extended-review"]) el(id).addEventListener("click", async event => {
     const button = event.currentTarget;
     const feedback = el("review-feedback");
-    button.disabled = true;
+    el("run-news-review").disabled = el("run-extended-review").disabled = true;
     feedback.textContent = "Collecting news and analyzing your stocks…";
     try {
-        await api("news-reviews/run", {});
+        await api("news-reviews/run" + (button.id === "run-extended-review" ? "?extended=true" : ""), {});
+        void refreshCredit();
         feedback.textContent = Object.keys(reviewFilters).length
             ? "Run saved. Clear filters if it is outside your current view."
             : "Run saved. Open its decisions in Run history.";
@@ -990,7 +1099,7 @@ el("run-news-review").addEventListener("click", async event => {
     } catch (error) {
         feedback.textContent = error.message;
     } finally {
-        button.disabled = false;
+        el("run-news-review").disabled = el("run-extended-review").disabled = false;
     }
 });
 
@@ -1266,6 +1375,7 @@ bind("ask-form", async data => {
     if (currentAnalysis !== snapshot) return;
     const references = result.evidence.filter(source => result.source_ids.includes(source.id));
     el("answer").replaceChildren(node("p", result.summary), node("p", result.uncertainty, "meta"),
+        node("p", openaiCost(result), "meta"),
         ...references.map(source => { const line = node("p"); line.append(linkFor(source)); return line; }));
 });
 
@@ -1341,6 +1451,7 @@ for (const button of document.querySelectorAll("nav button[data-tab]")) {
         if (button.dataset.tab === "model-comparison") void loadComparisons();
         try {
             await refresh();
+            if (["news-reviews", "model-comparison"].includes(button.dataset.tab)) void refreshCredit();
             if (button.dataset.tab === "today") void loadWatchSuggestions();
             if (button.dataset.tab === "security") await loadUsers();
         } catch (error) { notice(error.message, true); }

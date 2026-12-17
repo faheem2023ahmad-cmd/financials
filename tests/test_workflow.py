@@ -14,6 +14,7 @@ from advisor.main import app
 
 class WorkflowTest(unittest.TestCase):
     def setUp(self):
+        self.trades = []
         self.state, self.revision = {}, 0
         self.addCleanup(patch.stopall)
         patch.dict(os.environ, {"MARKET_MODE": "demo"}).start()
@@ -27,15 +28,47 @@ class WorkflowTest(unittest.TestCase):
         )).start()
         self.auth = {"Cookie": accounts.COOKIE + "=test-session"}
 
-    def save(self, state, revision):
+    def save(self, state, revision, *, trade=None):
         if revision != self.revision:
             raise store.Conflict()
         self.state, self.revision = copy.deepcopy(state), revision + 1
+        if trade is not None:
+            self.trades.append(trade)
 
     def post(self, route, data, status=200):
         response = self.client.post("/api/" + route, json=data, headers=self.auth)
         self.assertEqual(response.status_code, status, response.text)
         return response.json()
+
+    def test_trade_cash_basis_and_stale_submission(self):
+        trade = {"symbol": "MU", "shares": 2, "price": 10, "side": "buy", "revision": 0}
+        self.post("portfolio/trade", trade, 400)
+        self.post("cash", {"amount": 100})
+        self.post("portfolio/trade", dict(trade, revision=1))
+        self.post("portfolio/trade", dict(trade, revision=1), 409)
+        self.post("portfolio/trade", dict(trade, price=20, revision=2))
+        self.assertEqual(self.state["holdings"]["MU"]["cost"], 15)
+        self.assertEqual(self.state["cash"], 40)
+        sale = dict(trade, side="sell", price=25, revision=3)
+        self.post("portfolio/trade", dict(sale, shares=5), 400)
+        self.post("portfolio/trade", dict(sale, shares=0), 422)
+        self.post("portfolio/trade", dict(sale, shares=1.5))
+        self.assertEqual(self.state["cash"], 77.5)
+        self.assertEqual(self.state["holdings"]["MU"]["cost"], 15)
+        self.post("portfolio/trade", dict(sale, shares=2.5, revision=4))
+        self.assertEqual(self.state["cash"], 140)
+        self.assertNotIn("MU", self.state["holdings"])
+        self.assertEqual([t["side"] for t in self.trades], ["buy", "buy", "sell", "sell"])
+        self.assertEqual([t["realized"] for t in self.trades], [None, None, 15, 25])
+        self.assertEqual(self.trades[-1]["cash_before"], 77.5)
+        self.assertEqual(self.trades[-1]["cash_after"], 140)
+
+    def test_credit_privacy_and_extended_review(self):
+        self.assertEqual(self.client.get("/api/openai-credit", headers=self.auth).status_code, 403)
+        with patch("advisor.main.model_comparison.run", return_value="run") as run:
+            self.post("news-reviews/run?extended=true", {})
+            self.assertTrue(run.call_args.kwargs["extended"])
+            self.assertEqual(run.call_args.args[2], ("openai",))
 
     def test_auth_and_validation(self):
         self.assertEqual(self.client.get("/", follow_redirects=False).status_code, 303)

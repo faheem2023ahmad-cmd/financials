@@ -52,3 +52,4 @@
 -- Runtime permissions after applying 08_model_comparisons.sql.
 -- GRANT SELECT, INSERT ON OBJECT::dbo.ModelComparisonRun TO [YOUR_DATABASE_USER];
 -- GRANT SELECT, INSERT ON OBJECT::dbo.ModelComparisonOpinion TO [YOUR_DATABASE_USER];
+-- GRANT SELECT, INSERT ON OBJECT::dbo.UserPortfolioTransaction TO [YOUR_DATABASE_USER];

@@ -29,6 +29,9 @@ async function submit(path, body, button) {
         const response = await fetch("/api/auth/" + path, {
             method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
         });
+        if (!response.headers.get("content-type")?.includes("application/json")) {
+            throw Error("Account service unavailable (HTTP " + response.status + "). Please try again.");
+        }
         const result = await response.json();
         if (!response.ok) throw Error(typeof result.detail === "string" ? result.detail : "Check your details and try again.");
         if (result.next === "workspace") {

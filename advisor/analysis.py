@@ -10,6 +10,7 @@ from statistics import mean
 
 import httpx
 
+from .openai_cost import estimate
 from .market_sources import alpaca_bars, alpaca_feed, edgar_evidence, market_provider, safe_url
 
 
@@ -269,6 +270,8 @@ def explain(question, snapshot, plan, position):
         if not isinstance(refs, list) or any(not isinstance(ref, str) or ref not in valid_ids for ref in refs):
             raise ValueError()
         return {**{key: result[key] for key in ("summary", "uncertainty", "source_ids")},
+                "cost": estimate(getattr(response, "model", None) or model,
+                                 response.usage.model_dump() if getattr(response, "usage", None) else None),
                 "prompt_version": "analyst-evidence-v2", "model": model}
     except (OpenAIError, TypeError, ValueError, IndexError):
         raise ValueError("Analyst response unavailable. Check model access or try again.") from None

@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import accounts, intelligence, model_comparison, store
+from . import accounts, billing, intelligence, model_comparison, store
 from .analysis import analyze, explain, plan_check, prices, ticker, valuation
 from .history import request_counts
 from .market_sources import alpaca_news, portfolio_trades
@@ -179,10 +179,15 @@ def index(request: Request):
     return FileResponse(web / "index.html")
 
 
+@app.get("/api/openai-credit", dependencies=[Depends(require_admin)])
+def openai_credit():
+    return JSONResponse(billing.balance(), headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/workspace")
 def workspace(user=Depends(require_user)):
     state, _ = store.read()
-    return {"state": state, "mode": mode(), "analyst": bool(os.getenv("OPENAI_API_KEY")), "user": user}
+    return {"state": state, "extended_model": model_comparison.extended_model(), "mode": mode(), "analyst": bool(os.getenv("OPENAI_API_KEY")), "user": user}
 
 
 @app.get("/api/news", dependencies=[Depends(require_user)])
@@ -219,9 +224,13 @@ def news_reviews(symbol: str = "", start: datetime | None = None, end: datetime 
 
 
 @app.post("/api/news-reviews/run", dependencies=[Depends(require_user)])
-def start_news_review():
+def start_news_review(extended: bool = False):
     try:
-        saved = run_review(datetime.now(timezone.utc), mode(), trigger="manual")
+        at = datetime.now(timezone.utc)
+        if extended:
+            saved = model_comparison.run(at, mode(), ("openai",), extended=True)
+        else:
+            saved = run_review(at, mode(), trigger="manual")
     except Exception as exc:
         logging.getLogger(__name__).warning("Manual news review could not be saved (%s).", type(exc).__name__)
         raise store.StoreError("The review could not be saved. Check the database and app logs.") from None
@@ -364,7 +373,7 @@ def analyst(body: AnalystQuery):
 
 @app.get("/api/portfolio", dependencies=[Depends(require_user)])
 def portfolio():
-    state, _ = store.read()
+    state, revision = store.read()
     holdings = state.get("holdings", {})
     market_mode = mode()
     trades = portfolio_trades(tuple(holdings)) if market_mode == "connected" else {}
@@ -381,7 +390,7 @@ def portfolio():
         output.append({"symbol": symbol, **holding, "price": mark, "as_of": as_of, "stale": stale,
                        "price_feed": trade.get("feed"),
                        **valuation(holding["shares"], holding["cost"], mark)})
-    return {"rows": output, "cash": state.get("cash"), "mode": market_mode}
+    return {"revision": revision, "rows": output, "cash": state.get("cash"), "mode": market_mode}
 
 
 @app.get("/api/admin/users", dependencies=[Depends(require_admin)])
@@ -450,6 +459,63 @@ class Holding(BaseModel):
 class HoldingRemoval(BaseModel):
     symbol: str
     original_updated_at: str | None = None
+
+
+@app.get("/api/portfolio/transactions", dependencies=[Depends(require_user)])
+def portfolio_transactions(before: int | None = None):
+    if before is not None and not 0 < before < 2**63:
+        raise ValueError("Invalid transaction cursor.")
+    return store.transaction_history(before)
+
+
+class PortfolioTrade(BaseModel):
+    symbol: str
+    side: str = Field(pattern="^(buy|sell)$")
+    shares: Decimal = Field(gt=0, le=10**9, decimal_places=8)
+    price: Decimal = Field(gt=0, le=10**9, decimal_places=8)
+    revision: int
+
+
+@app.post("/api/portfolio/trade", dependencies=[Depends(require_user)])
+def record_trade(body: PortfolioTrade):
+    symbol = ticker(body.symbol)
+    state, revision = store.read()
+    if body.revision != revision:
+        raise store.Conflict("Portfolio changed. Refresh prices and check the trade again.")
+    holdings = state.setdefault("holdings", {})
+    position = holdings.get(symbol, {})
+    held = Decimal(str(position.get("shares", 0)))
+    average = Decimal(str(position.get("cost", 0)))
+    cash = Decimal(str(state.get("cash") or 0))
+    cash_before = cash
+    value = body.price * body.shares
+    if body.side == "buy":
+        if value > cash:
+            raise ValueError("Insufficient buying power. Set your available cash first.")
+        if symbol not in holdings and len(holdings) >= 25:
+            raise ValueError("The workspace supports up to 25 tracked holdings.")
+        shares = held + body.shares
+        average = (held * average + value) / shares
+        cash -= value
+    else:
+        if body.shares > held:
+            raise ValueError("Cannot sell more shares than you hold.")
+        shares = held - body.shares
+        cash += value
+    if shares > 10**9 or cash > 10**12:
+        raise ValueError("Trade exceeds portfolio limits.")
+    if shares:
+        holdings[symbol] = {"shares": float(shares), "cost": float(average),
+                            "updated_at": datetime.now(timezone.utc).isoformat()}
+    else:
+        del holdings[symbol]
+    state["cash"] = float(cash)
+    store.write(state, revision, trade={
+        "symbol": symbol, "side": body.side, "shares": body.shares, "price": body.price,
+        "total": value, "cash_before": cash_before, "cash_after": cash,
+        "realized": (body.price - average) * body.shares if body.side == "sell" else None,
+    })
+    return {"symbol": symbol, "cash": state["cash"], "value": float(value)}
 
 
 class Cash(BaseModel):
